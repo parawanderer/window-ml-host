@@ -415,6 +415,38 @@ fn the_exclude_line_names_the_folder_from_the_worktree_top() {
     e.h.close();
 }
 
+#[test]
+#[ignore = "H16a: the exclude writer is not built yet"]
+fn a_remount_writes_no_exclude_line_even_after_the_line_was_removed() {
+    if !have_git() {
+        return;
+    }
+    let mut e = Env::new();
+    let repo = repo_at(&e.root.join("w"));
+    let exclude = common_dir(&repo).join("info/exclude");
+    let m = e.mount(S, &repo, "rw", Some(UP), true);
+    assert!(std::fs::read_to_string(&exclude).unwrap().contains("/window-ml-files/"), "the create wrote no line");
+    e.unmount(S, &m);
+
+    // The person takes the line out. A remount is not a create: it must not put it back.
+    let text = std::fs::read_to_string(&exclude).unwrap();
+    let stripped: String =
+        text.lines().filter(|l| l.trim_end() != "/window-ml-files/").map(|l| format!("{l}\n")).collect();
+    std::fs::write(&exclude, &stripped).unwrap();
+    let m = e.mount(S, &repo, "rw", Some(UP), false);
+    assert_eq!(std::fs::read_to_string(&exclude).unwrap(), stripped, "a remount re-added the exclude line");
+    assert!(ignored(&repo, "window-ml-files").is_none());
+    e.unmount(S, &m);
+
+    // And the folder gone: a remount without create is `FolderGone` and leaves the exclude file alone.
+    std::fs::remove_dir_all(repo.join("window-ml-files")).unwrap();
+    let before = std::fs::read(&exclude).unwrap();
+    let err = e.mount_err(S, &repo, "rw", Some(UP), false);
+    assert_eq!(code_of(&err), "FolderGone");
+    assert_eq!(std::fs::read(&exclude).unwrap(), before, "a refused remount wrote the exclude file");
+    e.h.close();
+}
+
 // --- B. an untrusted .git gets no write outside the repository ---
 
 #[test]
