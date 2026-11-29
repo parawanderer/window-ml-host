@@ -2230,10 +2230,13 @@ mod tests {
             assert_ne!(v["error"]["code"], "Refused", "{name} natively reads its arguments: {v}");
         }
         // Not offered where it is refused, as `register` is not.
-        let hello = one_call(hub, json!({ "seq": 2, "call": "hello" })).await;
+        let hello = one_call(hub.clone(), json!({ "seq": 2, "call": "hello" })).await;
         assert!(hello["value"]["put"].is_null(), "{hello}");
         let hello = one_call(Transport::Native, json!({ "seq": 2, "call": "hello" })).await;
         assert_eq!(hello["value"]["put"]["max"], put::MAX_PUT, "{hello}");
+        assert_eq!(hello["value"]["splice"]["max"], mounts::DIFF_CAP, "{hello}");
+        let hello = one_call(hub, json!({ "seq": 3, "call": "hello" })).await;
+        assert!(hello["value"]["splice"].is_null(), "the splice is a mount's, and a mount is native-only: {hello}");
     }
 
     // --- `/files` in a spawn: the flag that tells the worker it maps, and the one transport it is false for ---

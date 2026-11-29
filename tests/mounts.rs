@@ -1044,3 +1044,266 @@ fn a_recursive_write_on_a_folder_that_holds_attached_is_refused() {
     assert!(e.h.raw("spawn", a).is_ok(), "a folder beside attached/ holds nothing of it");
     e.h.close();
 }
+
+// --- the splice: a redacted value written back to its own file (window-ml SECRET_HANDLES.md, ruling 100) ---
+
+/// The value P holds, which no answer or refusal may quote.
+const SECRET: &str = "s3cr3t-value-0123456789";
+
+/// A project file `p.env` holding [`SECRET`] on its first line, mounted; the mount id and P's basis.
+fn splice_env() -> (Env, String, Value) {
+    let mut e = Env::new();
+    std::fs::write(e.proj.join("p.env"), format!("KEY={SECRET}\nother=1\n")).unwrap();
+    let m = e.mount("s1");
+    let b = e.basis(&m, "p.env");
+    (e, m, b)
+}
+
+/// The one part that puts P's value (bytes 4.. of P) in place of `drop` bytes at 4 of the sent content.
+fn value_part(drop: usize) -> Value {
+    json!([{ "at": 4, "drop": drop, "from": 4, "take": SECRET.len() }])
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    hex_of(&sha2::Sha256::digest(b))
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A refusal that leaves P as it was, no temp file behind, and P's value in none of its text.
+fn assert_refused_untouched(e: &Env, r: &Refused, code: &str, before: &[u8]) {
+    assert_eq!(code_of(r), code, "{r}");
+    assert!(!r.to_string().contains(SECRET), "a refusal quotes P: {r}");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), before);
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+}
+
+#[test]
+fn hello_offers_the_splice_with_its_cap() {
+    let e = Env::new();
+    let mut h = e.h;
+    assert_eq!(h.ok("hello", json!({}))["splice"], json!({ "max": 1 << 20 }));
+    h.close();
+}
+
+#[test]
+fn a_fake_of_the_values_length_is_replaced_by_ps_own_bytes() {
+    let (mut e, m, b) = splice_env();
+    let fake = "RDCTabcdefghijklmnopqrs";
+    assert_eq!(fake.len(), SECRET.len());
+    let sent = format!("KEY={fake}\nother=2\n");
+    let id = e.begin(&m, "p.env", &b, sent.as_bytes()).unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(fake.len()) } })).unwrap();
+    let landed = format!("KEY={SECRET}\nother=2\n");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), landed.as_bytes());
+    assert_eq!((r["size"].clone(), r["sha256"].clone()), (json!(landed.len()), json!(sha_hex(landed.as_bytes()))));
+    assert!(!r.to_string().contains(SECRET), "the answer carries P's bytes: {r}");
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
+
+#[test]
+fn a_marker_changes_the_length_and_the_answer_describes_the_bytes_that_landed() {
+    let (mut e, m, b) = splice_env();
+    let marker = "[REDACTED:KEY]";
+    let sent = format!("KEY={marker}\nother=2\n");
+    let id = e.begin(&m, "p.env", &b, sent.as_bytes()).unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(marker.len()) } })).unwrap();
+    let landed = format!("KEY={SECRET}\nother=2\n");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), landed.as_bytes());
+    assert_eq!(r["size"], json!(landed.len()), "{r}");
+    assert_eq!(r["sha256"], json!(sha_hex(landed.as_bytes())), "{r}");
+    assert!(!r.to_string().contains(SECRET), "the answer carries P's bytes: {r}");
+    e.h.close();
+}
+
+#[test]
+fn several_parts_take_from_anywhere_in_p_and_keep_the_file_mode() {
+    let (mut e, m, _) = splice_env();
+    std::fs::set_permissions(e.proj.join("p.env"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let b = e.basis(&m, "p.env");
+    // Two markers of the one value, and a part that restores "other" from P's second line.
+    let sent = b"A=[R]\nB=[R]\nC=xxxxx\n";
+    let parts = json!([
+        { "at": 2, "drop": 3, "from": 4, "take": SECRET.len() },
+        { "at": 8, "drop": 3, "from": 4, "take": SECRET.len() },
+        { "at": 14, "drop": 5, "from": 5 + SECRET.len(), "take": 5 },
+    ]);
+    let id = e.begin(&m, "p.env", &b, sent).unwrap();
+    e.h.ok("commit", json!({ "id": id, "splice": { "parts": parts } }));
+    let landed = format!("A={SECRET}\nB={SECRET}\nC=other\n");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), landed.as_bytes());
+    assert_eq!(std::fs::metadata(e.proj.join("p.env")).unwrap().permissions().mode() & 0o777, 0o600);
+    e.h.close();
+}
+
+#[test]
+fn an_empty_parts_list_lands_the_sent_bytes_as_a_plain_commit_does() {
+    let (mut e, m, b) = splice_env();
+    let id = e.begin(&m, "p.env", &b, b"plain\n").unwrap();
+    let r = e.h.ok("commit", json!({ "id": id, "splice": { "parts": [] } }));
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), b"plain\n");
+    assert_eq!((r["size"].clone(), r["sha256"].clone()), (json!(6), json!(sha_hex(b"plain\n"))));
+    e.h.close();
+}
+
+#[test]
+fn p_edited_or_only_touched_after_the_store_is_changed_since_judged() {
+    // Another content at the same size, and the same content with a new mtime: the basis compares both.
+    for edit in ["other", "touch"] {
+        let (mut e, m, b) = splice_env();
+        let p = e.proj.join("p.env");
+        let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+        let before = if edit == "other" {
+            let t = format!("KEY={}\nother=1\n", "x".repeat(SECRET.len()));
+            std::fs::write(&p, &t).unwrap();
+            t.into_bytes()
+        } else {
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+            std::fs::read(&p).unwrap()
+        };
+        let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+        assert_refused_untouched(&e, &r, "ChangedSinceJudged", &before);
+        e.h.close();
+    }
+}
+
+#[test]
+fn p_renamed_over_or_swapped_for_a_symlink_after_the_store_gives_none_of_its_bytes() {
+    for swap in ["rename", "symlink"] {
+        let (mut e, m, b) = splice_env();
+        let p = e.proj.join("p.env");
+        let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+        // The same bytes under a new inode, or a symlink to a copy elsewhere: neither is the file judged.
+        let elsewhere = e.root.join("elsewhere.env");
+        std::fs::copy(&p, &elsewhere).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        if swap == "rename" {
+            let twin = e.proj.join("twin");
+            std::fs::copy(&p, &twin).unwrap();
+            std::fs::rename(&twin, &p).unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+            symlink(&elsewhere, &p).unwrap();
+        }
+        let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+        assert_eq!(code_of(&r), "ChangedSinceJudged", "{swap}: {r}");
+        assert!(!r.to_string().contains(SECRET));
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), before, "{swap}: the symlink's target is untouched");
+        assert_eq!(std::fs::read(&p).unwrap(), before, "{swap}");
+        assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+        e.h.close();
+    }
+}
+
+#[test]
+fn p_hard_linked_after_the_store_is_refused() {
+    let (mut e, m, b) = splice_env();
+    let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    std::fs::hard_link(e.proj.join("p.env"), e.proj.join("alias.env")).unwrap();
+    let before = std::fs::read(e.proj.join("p.env")).unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+    assert_refused_untouched(&e, &r, "HardLinked", &before);
+    e.h.close();
+}
+
+#[test]
+fn p_over_the_diff_cap_is_too_big_to_splice_and_a_plain_commit_still_lands() {
+    let mut e = Env::new();
+    let p = e.proj.join("p.env");
+    let mut big = format!("KEY={SECRET}\n").into_bytes();
+    big.resize((1 << 20) + 1, b'.');
+    std::fs::write(&p, &big).unwrap();
+    let m = e.mount("s1");
+    let b = e.basis(&m, "p.env");
+    assert!(b.get("sha256").is_none(), "{b}");
+    let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+    assert_refused_untouched(&e, &r, "EFBIG", &big);
+    let b = e.basis(&m, "p.env");
+    e.put(&m, "p.env", &b, b"replaced\n").unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), b"replaced\n");
+    e.h.close();
+}
+
+#[test]
+fn a_splice_on_a_new_file_has_nothing_to_restore_from() {
+    let mut e = Env::new();
+    let m = e.mount("s1");
+    let id = e.begin(&m, "new.env", &Value::Null, b"KEY=[REDACTED:KEY]\n").unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+    assert_eq!(code_of(&r), "BadRequest", "{r}");
+    assert!(!e.proj.join("new.env").exists());
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
+
+#[test]
+fn a_malformed_splice_is_a_bad_request_and_writes_nothing() {
+    let sent = b"KEY=[REDACTED:KEY]\nother=2\n";
+    let n = SECRET.len();
+    // Sorted and empty, so only their number is wrong.
+    let many: Vec<Value> = (0..4097).map(|_| json!({ "at": 0, "drop": 0, "from": 0, "take": 0 })).collect();
+    let bad = [
+        ("not an object", json!([])),
+        ("no parts", json!({})),
+        ("parts not a list", json!({ "parts": {} })),
+        ("a negative field", json!({ "parts": [{ "at": -1, "drop": 1, "from": 0, "take": 1 }] })),
+        ("a missing field", json!({ "parts": [{ "at": 0, "drop": 1, "from": 0 }] })),
+        ("a string field", json!({ "parts": [{ "at": "4", "drop": 14, "from": 4, "take": n }] })),
+        (
+            "unsorted",
+            json!({ "parts": [{ "at": 10, "drop": 1, "from": 0, "take": 1 }, { "at": 2, "drop": 1, "from": 0, "take": 1 }] }),
+        ),
+        (
+            "overlapping",
+            json!({ "parts": [{ "at": 2, "drop": 4, "from": 0, "take": 1 }, { "at": 4, "drop": 1, "from": 0, "take": 1 }] }),
+        ),
+        ("past the sent content", json!({ "parts": [{ "at": 20, "drop": 20, "from": 4, "take": n }] })),
+        ("past P", json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": 4096 }] })),
+        ("too many parts", json!({ "parts": many })),
+    ];
+    for (what, splice) in bad {
+        let (mut e, m, b) = splice_env();
+        let before = std::fs::read(e.proj.join("p.env")).unwrap();
+        let id = e.begin(&m, "p.env", &b, sent).unwrap();
+        let r = e.h.raw("commit", json!({ "id": id, "splice": splice })).unwrap_err();
+        assert_eq!(code_of(&r), "BadRequest", "{what}: {r}");
+        assert_refused_untouched(&e, &r, "BadRequest", &before);
+        e.h.close();
+    }
+}
+
+#[test]
+fn a_splice_that_would_land_over_the_stores_cap_is_too_big() {
+    let (mut e, m, b) = splice_env();
+    let sent = b"KEY=[R]\n";
+    let before = std::fs::read(e.proj.join("p.env")).unwrap();
+    let f = e.h.ok(
+        "store",
+        json!({ "mount": m, "session": "s1", "path": "p.env", "size": sent.len(), "basis": b, "cap": sent.len() }),
+    );
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("write", json!({ "id": id, "offset": 0, "bytes": b64(sent) }));
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(3) } })).unwrap_err();
+    assert_refused_untouched(&e, &r, "EFBIG", &before);
+    e.h.close();
+}
+
+#[test]
+fn a_splice_on_a_puts_commit_is_a_bad_request() {
+    let mut e = Env::new();
+    let f = e.h.ok("put", json!({ "path": e.proj.join("new.txt"), "size": 3 }));
+    let id = f["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with('p'), "{f}");
+    e.h.ok("write", json!({ "id": id, "offset": 0, "bytes": b64(b"abc") }));
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": [] } })).unwrap_err();
+    assert_eq!(code_of(&r), "BadRequest", "{r}");
+    assert!(!e.proj.join("new.txt").exists());
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
