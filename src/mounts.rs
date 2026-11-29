@@ -551,7 +551,7 @@ impl Mount {
         };
         let full = self.path.join(rel);
         let staged = Staged::new(dir, &name, id, size, full, self.root.clone(), self.root_rel(rel));
-        Ok(Stored { staged, mount: self.id.clone(), session: self.session.clone(), judged, mode, rel: rel.into() })
+        Ok(Stored { staged, mount: self.id.clone(), session: self.session.clone(), judged, mode, cap, rel: rel.into() })
     }
 
     /// Deletes a regular file whose basis is the one judged. In `attached/` too: the worker asks first (H6).
@@ -620,6 +620,8 @@ pub struct Stored {
     pub session: String,
     judged: Option<Basis>,
     mode: Mode,
+    /// The most bytes the store may land, a splice's included.
+    cap: u64,
     pub rel: String,
 }
 
@@ -636,6 +638,124 @@ impl Stored {
                 _ => changed(&rel),
             },
         })
+    }
+}
+
+impl Stored {
+    /// [`Stored::commit`] with a splice: the target is read ONCE, into memory, through the held parent with no
+    /// symlink followed, and compared with the judged basis (identity, size, mtime and the hash of the bytes read);
+    /// every part's `take` bytes come from that buffer, so no byte of another file, or of this one after the compare,
+    /// can land. The judged basis must carry a hash, which it does at or under [`DIFF_CAP`]. The hex sha256 and the size
+    /// of the bytes that landed. The residual of [`Stored::commit`] stands: the compare and the rename are two steps.
+    pub fn commit_spliced(&mut self, splice: &Splice) -> Result<(String, u64), Refusal> {
+        let rel = self.rel.clone();
+        let Some(judged) = self.judged.clone() else {
+            return Err(
+                Fail("BadRequest", format!("{rel} is new: a splice restores bytes of the file it replaces")).into()
+            );
+        };
+        let too_big = |size: u64| Refusal::TooBig {
+            message: format!("{rel} is {size} bytes, over the {DIFF_CAP} a splice compares"),
+            size,
+            cap: DIFF_CAP,
+        };
+        if judged.sha256.is_none() {
+            return Err(too_big(judged.size));
+        }
+        let (dir, name) = self.staged.target_at();
+        let Some((file, st)) = open_file(dir, name)? else { return Err(changed::<()>(&rel).unwrap_err().into()) };
+        if st.st_nlink > 1 {
+            return Err(Fail("HardLinked", format!("{rel} has another name: a write would change it too")).into());
+        }
+        let size = st.st_size as u64;
+        if size > DIFF_CAP {
+            return Err(too_big(size));
+        }
+        let mut current = vec![0u8; size as usize];
+        if file.read_exact_at(&mut current, 0).is_err() {
+            return Err(changed::<()>(&rel).unwrap_err().into());
+        }
+        let (dev, ino) = dev_ino(&st);
+        let now =
+            Basis { dev, ino, size, mtime_ns: mtime_ns(&st), sha256: Some(hex::encode(Sha256::digest(&current))) };
+        if now != judged {
+            return Err(changed::<()>(&rel).unwrap_err().into());
+        }
+        if let Some(p) = splice.parts.iter().find(|p| p.from.checked_add(p.take).is_none_or(|e| e > size)) {
+            let (from, take) = (p.from, p.take);
+            return Err(Fail("BadRequest", format!("a part takes {take} bytes at {from}, past {rel}'s {size}")).into());
+        }
+        let landed = splice.landed(self.staged.size);
+        if landed > self.cap {
+            let cap = self.cap;
+            return Err(Refusal::TooBig {
+                message: format!("{landed} bytes would land, over the cap of {cap}"),
+                size: landed,
+                cap,
+            });
+        }
+        let sha256 = self.staged.finish_spliced(
+            self.mode,
+            &current,
+            &splice.parts,
+            &mut |dir, name| match open_file(dir, name)? {
+                Some((file, st)) if st.st_nlink == 1 && Basis::of(&file, &st).map_err(io_fail)? == judged => Ok(true),
+                _ => changed(&rel),
+            },
+        )?;
+        Ok((sha256, landed))
+    }
+}
+
+// --- the splice (window-ml SECRET_HANDLES.md, "A redacted value written back to its own file is restored") ---
+
+/// The most parts one splice may carry.
+pub const MAX_PARTS: usize = 4096;
+
+/// A store's commit that restores bytes of the file it replaces: one part per slot, sorted by `at`, none overlapping
+/// another and each inside the sent bytes. Whether each lies inside the file is checked at the commit, against the
+/// bytes read there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Splice {
+    pub parts: Vec<put::Part>,
+}
+
+impl Splice {
+    /// Reads a commit's `splice` against the store's `sent` size; absent or null is `None`.
+    pub fn parse(v: Option<&Value>, sent: u64) -> Result<Option<Splice>, Fail> {
+        let bad = |m: &str| Fail("BadRequest", format!("splice is {{ parts: [{{ at, drop, from, take }}] }}: {m}"));
+        let o = match v {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Object(o)) => o,
+            Some(_) => return Err(bad("it is not an object")),
+        };
+        let Some(Value::Array(list)) = o.get("parts") else { return Err(bad("parts is a list")) };
+        if list.len() > MAX_PARTS {
+            return Err(bad(&format!("there are at most {MAX_PARTS} parts")));
+        }
+        let mut parts = Vec::with_capacity(list.len());
+        let mut end = 0;
+        for p in list {
+            let u =
+                |k: &str| p.get(k).and_then(Value::as_u64).ok_or_else(|| bad("each field is a non-negative integer"));
+            let part = put::Part { at: u("at")?, drop: u("drop")?, from: u("from")?, take: u("take")? };
+            if part.at < end {
+                return Err(bad("the parts are sorted by at and do not overlap"));
+            }
+            end = part
+                .at
+                .checked_add(part.drop)
+                .filter(|e| *e <= sent)
+                .ok_or_else(|| bad("a part lies past the sent bytes"))?;
+            parts.push(part);
+        }
+        Ok(Some(Splice { parts }))
+    }
+
+    /// The size of the bytes that land: the sent size less every part's `drop`, plus every part's `take`.
+    pub fn landed(&self, sent: u64) -> u64 {
+        let (dropped, taken) = self.parts.iter().fold((0u64, 0u64), |(d, t), p| (d + p.drop, t.saturating_add(p.take)));
+        (sent - dropped).saturating_add(taken)
     }
 }
 

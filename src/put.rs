@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -182,20 +183,19 @@ impl Staged {
     }
 
     /// The temp file, created on first use through the held parent: `O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`, so while it
-    /// is staged no other user can read or write a half-written attachment. `finish` gives it its final mode.
+    /// is staged no other user can read or write a half-written attachment. `finish` gives it its final mode. Opened
+    /// for reading too, so a splice can copy the sent bytes out of it.
     fn tmp_file(&mut self) -> Result<&mut File, Fail> {
         if self.tmp.is_none() {
-            let mode = Mode::RUSR | Mode::WUSR;
-            let fd = rustix::fs::openat(
-                &self.parent,
-                self.tmp_name.as_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                mode,
-            )
-            .map_err(io_fail)?;
-            self.tmp = Some(File::from(fd));
+            let fd = create_private(&self.parent, &self.tmp_name)?;
+            self.tmp = Some(fd);
         }
         Ok(self.tmp.as_mut().expect("just created"))
+    }
+
+    /// The held parent directory and the target's name in it.
+    pub fn target_at(&self) -> (&OwnedFd, &str) {
+        (&self.parent, &self.name)
     }
 
     /// Appends the chunk that starts at `offset`; the checks of `write`.
@@ -258,6 +258,95 @@ impl Staged {
         // Renamed: the temp name no longer exists, so Drop must not unlink it.
         self.tmp = None;
         Ok(hex::encode(std::mem::take(&mut self.hasher).finalize()))
+    }
+}
+
+/// A new `0600` file `name` in `dir`, for reading and writing: `O_CREAT|O_EXCL|O_NOFOLLOW`.
+fn create_private(dir: &OwnedFd, name: &str) -> Result<File, Fail> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR).map_err(io_fail)?))
+}
+
+/// One slot of a splice: the `drop` bytes at `at` of the sent content become the `take` bytes at `from` of the file
+/// the commit replaces (window-ml SECRET_HANDLES.md, ruling 100).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub at: u64,
+    pub drop: u64,
+    pub from: u64,
+    pub take: u64,
+}
+
+/// A second temp file in the held parent, removed on drop unless it was renamed into place.
+struct Spliced<'a> {
+    parent: &'a OwnedFd,
+    name: String,
+    file: File,
+    placed: bool,
+}
+
+impl Drop for Spliced<'_> {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = rustix::fs::unlinkat(self.parent, self.name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+/// Copies `len` bytes at `at` of `from` to the end of `to`, hashing them.
+fn copy_range(from: &File, at: u64, len: u64, to: &mut File, h: &mut Sha256) -> Result<(), Fail> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let (mut pos, end) = (at, at + len);
+    while pos < end {
+        let n = buf.len().min((end - pos) as usize);
+        from.read_exact_at(&mut buf[..n], pos).map_err(io_fail)?;
+        to.write_all(&buf[..n]).map_err(io_fail)?;
+        h.update(&buf[..n]);
+        pos += n as u64;
+    }
+    Ok(())
+}
+
+impl Staged {
+    /// [`Staged::finish_as`] for a splice: the file that lands is the sent bytes with each part's `drop` bytes replaced
+    /// by its `take` bytes of `current`, the target's content as read once at the commit. The parts are sorted, do not
+    /// overlap and lie inside both the sent bytes and `current` (the caller's checks). It is written to a second temp
+    /// file; `check` runs right before the rename and must answer that the target may be replaced. The hex sha256 of
+    /// the bytes that landed.
+    pub fn finish_spliced(
+        &mut self,
+        mode: Mode,
+        current: &[u8],
+        parts: &[Part],
+        check: &mut dyn FnMut(&OwnedFd, &str) -> Result<bool, Fail>,
+    ) -> Result<String, Fail> {
+        if self.received != self.size {
+            return fail("BadRequest", format!("{} of the declared {} bytes arrived", self.received, self.size));
+        }
+        let size = self.size;
+        self.tmp_file()?;
+        let sent = self.tmp.as_ref().expect("just created");
+        let name = format!("{}-s", self.tmp_name);
+        let file = create_private(&self.parent, &name)?;
+        let mut out = Spliced { parent: &self.parent, name, file, placed: false };
+        let mut h = Sha256::new();
+        let mut pos = 0;
+        for p in parts {
+            copy_range(sent, pos, p.at - pos, &mut out.file, &mut h)?;
+            let taken = &current[p.from as usize..(p.from + p.take) as usize];
+            out.file.write_all(taken).map_err(io_fail)?;
+            h.update(taken);
+            pos = p.at + p.drop;
+        }
+        copy_range(sent, pos, size - pos, &mut out.file, &mut h)?;
+        rustix::fs::fchmod(&out.file, mode).map_err(io_fail)?;
+        out.file.sync_all().map_err(io_fail)?;
+        if !check(&self.parent, &self.name)? {
+            return fail("ChangedSinceJudged", format!("{} is not the file judged", self.rel));
+        }
+        rustix::fs::renameat(&self.parent, out.name.as_str(), &self.parent, self.name.as_str()).map_err(io_fail)?;
+        out.placed = true;
+        Ok(hex::encode(h.finalize()))
     }
 }
 
