@@ -754,15 +754,22 @@ fn uploads_is_exactly_window_ml_files_and_one_component_whenever_it_is_given() {
     ];
     for create in [true, false] {
         let mut e = Env::new();
-        std::fs::create_dir_all(e.proj.join(UP).join("attached")).unwrap();
-        std::fs::create_dir_all(e.proj.join(UP).join("agent")).unwrap();
+        // A remount needs the folder to exist, so that only the shape can be what decides; a create must not find
+        // one, or it is the Exists case and the positive control below cannot be a real create.
+        if !create {
+            std::fs::create_dir_all(e.proj.join(UP).join("attached")).unwrap();
+            std::fs::create_dir_all(e.proj.join(UP).join("agent")).unwrap();
+        }
         let proj = e.proj();
+        let before = tree(&e.proj);
         for u in bad {
             let err = e.mount_err(S, &proj, "rw", Some(u), create);
             assert_eq!(code_of(&err), "BadRequest", "uploads {u:?} with create {create}");
         }
-        // The positive control: the one shape that is accepted, with the folder prepared, on both calls.
+        tree_equal(&before, &e.proj, "a BadRequest uploads made something");
+        // The positive control: the one shape that is accepted, and with create it makes the folder itself.
         let m = e.mount(S, &proj, "rw", Some(UP), create);
+        assert_folder_created(&e.proj, UP);
         e.unmount(S, &m);
         e.h.close();
     }
