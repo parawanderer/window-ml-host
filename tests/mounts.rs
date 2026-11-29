@@ -1402,7 +1402,10 @@ fn a_part_with_an_extreme_offset_is_a_bad_request_and_never_panics() {
         ("from", json!({ "parts": [{ "at": 4, "drop": 14, "from": u64::MAX, "take": 1 }] })),
         ("take", json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": u64::MAX }] })),
         ("from and take", json!({ "parts": [{ "at": 4, "drop": 14, "from": u64::MAX - 1, "take": 2 }] })),
-        ("a second part inside the first", json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": n }, { "at": 4, "drop": 0, "from": 0, "take": 0 }] })),
+        (
+            "a second part inside the first",
+            json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": n }, { "at": 4, "drop": 0, "from": 0, "take": 0 }] }),
+        ),
     ];
     for (_what, splice) in bad {
         let (mut e, m, b) = splice_env();
@@ -1442,10 +1445,8 @@ fn a_store_judged_against_another_files_basis_is_refused_and_stages_nothing() {
     let before = std::fs::read(e.proj.join("p.env")).unwrap();
     // q holds the same bytes and is a different file. A basis names one file: a store against a sibling's stat must
     // never be accepted, or the splice would restore whatever that sibling held.
-    let r = e
-        .h
-        .raw("store", json!({ "mount": m, "session": "s1", "path": "p.env", "size": 19, "basis": q }))
-        .unwrap_err();
+    let r =
+        e.h.raw("store", json!({ "mount": m, "session": "s1", "path": "p.env", "size": 19, "basis": q })).unwrap_err();
     assert_eq!(code_of(&r), "ChangedSinceJudged", "{r}");
     assert!(!r.to_string().contains(SECRET), "{r}");
     assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), before);
