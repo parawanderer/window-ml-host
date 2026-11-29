@@ -639,8 +639,9 @@ worker's one retry. A part whose `from + take` lies past the file is `BadRequest
 `EFBIG` with the landed size. The result is written to a second temp file from the sent bytes and that buffer alone, so
 no byte of another file, or of this one after the compare, can land; then the compare-and-swap runs as for any commit,
 with its residual. The answer's `size` and `sha256` are those of the bytes that LANDED, not the bytes sent. Every
-refusal leaves the file as it was, removes both temp files and ends the store; no answer or refusal carries a byte of
-the file.
+refusal leaves the file as it was and removes both temp files; it ends the store too, except a commit short of the
+declared size, which keeps the store open for the rest, as for any commit. No answer or refusal carries a byte of the
+file.
 
 **`remove`** unlinks a regular file whose basis is the one judged (`ChangedSinceJudged` otherwise, a missing file
 included). It is `EROFS` on a read-only mount and `Protected` for a protected name. It is allowed in `attached/`: the
