@@ -146,6 +146,8 @@ struct Pending {
     repo: Option<gitconfig::RepoConfig>,
     /// The person's hiding rules, resolved at spawn (PROTOCOL.md, "The hide list"); empty unsandboxed.
     hides: sandbox::Hides,
+    /// The uploads folder `files` named, which the snapshot lists though git ignores it (H11).
+    uploads: Option<PathBuf>,
 }
 
 /// A call's first snapshot (H13), shared by a pipe's stages; `Err` is a null diff's reason.
@@ -484,6 +486,9 @@ impl Session {
             "put": if matches!(self.host.transport, Transport::Hub { .. }) { Value::Null } else { json!({ "max": put::MAX_PUT }) },
             // The mount calls (src/mounts.rs), refused over the hub like `put`.
             "mounts": matches!(self.host.transport, Transport::Native),
+            // `mount`'s `create` and the session folder's one shape, `window-ml-files/<name>` (FILE_ATTACHMENTS.md
+            // H16): a mount's, so native-only.
+            "sessionFolders": matches!(self.host.transport, Transport::Native),
             // A store's commit may restore bytes of the file it replaces, at or under `max` (SECRET_HANDLES.md, ruling
             // 100): a mount's, so native-only.
             "splice": if matches!(self.host.transport, Transport::Native) { json!({ "max": mounts::DIFF_CAP }) } else { Value::Null },
@@ -825,6 +830,7 @@ impl Session {
                 config,
                 repo,
                 hides,
+                uploads: files_dir,
             },
         );
         Ok(facts)
@@ -1463,9 +1469,13 @@ impl Session {
         let taken = match &p.repo {
             None => Err("not a git repository".to_string()),
             Some(repo) => {
-                let (git, repo, base) =
-                    (Git::on(&p.config.path), repo.clone(), self.host.store.snap_dir().to_path_buf());
-                tokio::task::spawn_blocking(move || CallSnapshot::take(git, &repo, &base, None))
+                let (git, repo, base, uploads) = (
+                    Git::on(&p.config.path),
+                    repo.clone(),
+                    self.host.store.snap_dir().to_path_buf(),
+                    p.uploads.clone(),
+                );
+                tokio::task::spawn_blocking(move || CallSnapshot::take(git, &repo, &base, uploads.as_deref()))
                     .await
                     .unwrap_or_else(|e| Err(format!("the snapshot failed: {e}")))
             }
@@ -1695,7 +1705,12 @@ impl Session {
         let uploads = match a.get("uploads") {
             None | Some(Value::Null) => None,
             Some(Value::String(u)) => Some(u.as_str()),
-            Some(_) => return fail("BadRequest", "uploads is a path relative to the mount"),
+            Some(_) => return fail("BadRequest", "uploads is window-ml-files/<the session's folder>"),
+        };
+        let create = match a.get("create") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return fail("BadRequest", "create is a boolean"),
         };
         let (config, others, id) = {
             let mut st = self.state.lock().unwrap();
@@ -1716,11 +1731,12 @@ impl Session {
             roots: &config.roots,
         };
         let other_paths: Vec<&Path> = others.iter().map(|m| m.path.as_path()).collect();
-        let m = Mount::open(id.clone(), session, path, writable, uploads, &limits, &other_paths)?;
+        let (m, made) = Mount::open(id.clone(), session, path, writable, uploads, create, &limits, &other_paths)?;
         let v = m.json();
         let mut st = self.state.lock().unwrap();
-        // Checked again under the lock: two mounts may have raced.
+        // Checked again under the lock: two mounts may have raced. A refusal here removes the folder the call made.
         if st.mounts.len() >= mounts::MAX_MOUNTS {
+            made.undo();
             return fail("Busy", format!("{} folders are already mounted", mounts::MAX_MOUNTS));
         }
         if let Some(o) = st
@@ -1728,12 +1744,17 @@ impl Session {
             .values()
             .find(|o| o.session == m.session && (o.path.starts_with(&m.path) || m.path.starts_with(&o.path)))
         {
-            return fail(
-                "MountRefused",
-                format!("{} overlaps {}, already mounted in this session", m.path.display(), o.path.display()),
-            );
+            let why = format!("{} overlaps {}, already mounted in this session", m.path.display(), o.path.display());
+            made.undo();
+            return fail("MountRefused", why);
         }
+        let real = m.path.clone();
         st.mounts.insert(id, Arc::new(m));
+        drop(st);
+        // Only a create writes the exclude line: a remount never does, even after the person removed it.
+        if create {
+            mounts::exclude_sessions(&real);
+        }
         Ok(v)
     }
 
