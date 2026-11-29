@@ -150,6 +150,10 @@ impl Env {
         let (home, home_p) = tmp();
         let proj = root.join("proj");
         std::fs::create_dir(&proj).unwrap();
+        // A fixture repository of its own: `CARGO_TARGET_TMPDIR` is inside this checkout, which IS a repository, so a
+        // create's exclude line would otherwise land in the checkout's `.git/info/exclude` on every run. Best-effort:
+        // with no git, the host writes no line either.
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&proj).output();
         let h = Env::host(&home_p, &root);
         Env { _tmp: root_dir, _home: home, root, proj, h }
     }
@@ -315,7 +319,11 @@ fn ignored(dir: &Path, path: &str) -> Option<PathBuf> {
         return None;
     }
     let (meta, _) = out.split_once('\t')?;
-    PathBuf::from(meta.rsplit_once(':')?.0.rsplit_once(':')?.0).canonicalize().ok()
+    // `check-ignore` prints its source relative to the PROCESS cwd (`.git/info/exclude` for a main repository), so a
+    // bare `canonicalize` would resolve it against whatever directory the test binary happens to run in.
+    let p = PathBuf::from(meta.rsplit_once(':')?.0.rsplit_once(':')?.0);
+    let p = if p.is_absolute() { p } else { dir.join(p) };
+    p.canonicalize().ok()
 }
 
 /// The non-comment, non-blank lines of an exclude file.
@@ -690,16 +698,35 @@ fn a_remount_remakes_a_missing_attached_or_agent_empty() {
     let mut e = Env::new();
     let proj = e.proj();
     let dir = e.proj.join(UP);
-    let m = e.mount(S, &proj, "rw", Some(UP), true);
+    let mut m = e.mount(S, &proj, "rw", Some(UP), true);
     for sub in ["attached", "agent"] {
         e.unmount(S, &m);
         std::fs::remove_dir(dir.join(sub)).unwrap();
-        let m = e.mount(S, &proj, "rw", Some(UP), false);
+        m = e.mount(S, &proj, "rw", Some(UP), false);
         let p = dir.join(sub);
         assert!(std::fs::symlink_metadata(&p).unwrap().is_dir(), "{} was not remade", p.display());
         assert_eq!(std::fs::read_dir(&p).unwrap().count(), 0, "{} is not empty", p.display());
-        e.unmount(S, &m);
     }
+    e.unmount(S, &m);
+    e.h.close();
+}
+
+#[test]
+#[ignore = "H16a: mount `create` is not built yet"]
+fn a_read_only_remount_that_would_remake_attached_is_erofs_and_makes_nothing() {
+    let mut e = Env::new();
+    // The folder by hand, so it is a remount and not a create: `attached/` missing, `agent/` there.
+    std::fs::create_dir_all(e.proj.join(UP).join("agent")).unwrap();
+    let proj = e.proj();
+    let before = tree(&e.proj);
+    let err = e.mount_err(S, &proj, "ro", Some(UP), false);
+    assert_eq!(code_of(&err), "EROFS", "a remake is a write; on an ro mount it is refused, not done quietly");
+    tree_equal(&before, &e.proj, "an ro remount wrote");
+
+    // The control: with both there, the same read-only remount holds.
+    std::fs::create_dir(e.proj.join(UP).join("attached")).unwrap();
+    let m = e.mount(S, &proj, "ro", Some(UP), false);
+    e.unmount(S, &m);
     e.h.close();
 }
 
@@ -802,19 +829,27 @@ fn without_create_a_missing_folder_is_folder_gone() {
 #[test]
 #[ignore = "H16a: mount `create` is not built yet"]
 fn a_workspace_that_is_not_a_repository_gets_no_write_and_no_error() {
-    // The root's own temp dir, checked to be inside no repository at all, so `gitconfig::inspect` finds none.
-    let (root_dir, root) = tmp();
+    // A root inside no repository at all, so `gitconfig::inspect` walks up and finds none. `CARGO_TARGET_TMPDIR` is
+    // inside this checkout, which is a repository, so the candidates are the system temp dir (unless it is `/tmp`,
+    // which `mount` reserves) and then HOME, whose SUBdirectories are mountable ("mount a project inside it").
+    let mut bases = vec![std::env::temp_dir()];
+    if let Ok(h) = std::env::var("HOME") {
+        bases.push(PathBuf::from(h));
+    }
+    let chosen = bases
+        .into_iter()
+        .filter(|b| b.exists())
+        .filter(|b| b != Path::new("/tmp") && !b.starts_with("/tmp/"))
+        .find(|b| !git_out(b, &["rev-parse", "--git-dir"]).0)
+        .and_then(|b| tempfile::tempdir_in(&b).ok());
+    let Some(root_dir) = chosen else {
+        eprintln!("skipped: no temp directory outside a git repository");
+        return;
+    };
+    let root = root_dir.path().canonicalize().unwrap();
     let proj = root.join("proj");
     std::fs::create_dir(&proj).unwrap();
-    let inside_repo = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(&proj)
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if inside_repo {
-        eprintln!("skipped: {} is inside a git repository", proj.display());
-        return;
-    }
+
     let (home, home_p) = tmp();
     let mut h = Host::start(&home_p);
     h.ok("configure", json!({ "roots": [root], "sandbox": false }));
