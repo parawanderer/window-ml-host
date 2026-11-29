@@ -21,7 +21,7 @@ use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::glob;
 use crate::hide_list::{self, Effect};
-use crate::mounts::{self, Basis, Mount, Refusal, Stored};
+use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
 use crate::procs;
 use crate::put::{self, Staged};
@@ -427,13 +427,16 @@ impl Session {
             "register" => self.register_group(args),
             "put" => self.put(args),
             "write" => self.write(args),
-            "commit" => self.commit(args),
             "mount" => self.mount(args),
             "unmount" => self.unmount(args),
             "stat" => self.stat(args),
             "list" => self.list(args),
-            "fetch" | "store" => {
-                let r = if call == "fetch" { self.fetch(args) } else { self.store(args) };
+            "fetch" | "store" | "commit" => {
+                let r = match call {
+                    "fetch" => self.fetch(args),
+                    "store" => self.store(args),
+                    _ => self.commit(args),
+                };
                 match r {
                     Ok(v) => Ok(v),
                     Err(Refusal::Fail(f)) => Err(f),
@@ -481,6 +484,9 @@ impl Session {
             "put": if matches!(self.host.transport, Transport::Hub { .. }) { Value::Null } else { json!({ "max": put::MAX_PUT }) },
             // The mount calls (src/mounts.rs), refused over the hub like `put`.
             "mounts": matches!(self.host.transport, Transport::Native),
+            // A store's commit may restore bytes of the file it replaces, at or under `max` (SECRET_HANDLES.md, ruling
+            // 100): a mount's, so native-only.
+            "splice": if matches!(self.host.transport, Transport::Native) { json!({ "max": mounts::DIFF_CAP }) } else { Value::Null },
             // `spawn.files` maps `/files` to a mount's uploads folder (FILE_ATTACHMENTS.md H9): a mount is native-only.
             "filesArgv": matches!(self.host.transport, Transport::Native),
             // `spawn.hideList`, the person's hiding rules (PROTOCOL.md, "The hide list").
@@ -1646,7 +1652,7 @@ impl Session {
 
     /// Puts a completed upload in place. The put is gone afterwards, whatever the outcome, except a commit that
     /// arrives short of the size, which can still be continued.
-    fn commit(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
+    fn commit(&self, a: &Map<String, Value>) -> Result<Value, Refusal> {
         let id = req_str(a, "id")?;
         let replace = opt_bool(a, "replace")?.unwrap_or(false);
         let mut staged = {
@@ -1654,17 +1660,22 @@ impl Session {
             st.sweep();
             if st.stores.contains_key(id) {
                 drop(st);
-                return self.commit_store(id);
+                return self.commit_store(id, a.get("splice"));
             }
             match st.puts.get(id) {
-                None => return fail("UnknownId", format!("no put or store {id:?}")),
+                None => return Err(Fail("UnknownId", format!("no put or store {id:?}")).into()),
                 Some(p) if p.received != p.size => {
-                    return fail("BadRequest", format!("{} of the declared {} bytes arrived", p.received, p.size));
+                    let m = format!("{} of the declared {} bytes arrived", p.received, p.size);
+                    return Err(Fail("BadRequest", m).into());
                 }
                 Some(_) => {}
             }
             st.puts.remove(id).expect("just found")
         };
+        // A put's target is a path the worker cannot read, so nothing of it is ever restored (SECRET_HANDLES.md).
+        if !matches!(a.get("splice"), None | Some(Value::Null)) {
+            return Err(Fail("BadRequest", "splice is for a store's commit; a put is never spliced".into()).into());
+        }
         // The hashing and the sync run without the state lock; a failure drops `staged`, which deletes the temp file.
         let sha256 = staged.finish(replace)?;
         Ok(json!({ "id": id, "path": staged.path, "rel": staged.rel, "size": staged.size, "sha256": sha256 }))
@@ -1797,27 +1808,33 @@ impl Session {
         Ok(json!({ "id": id, "mount": m.id, "path": rel, "size": size, "expiresInMs": PENDING_TTL.as_millis() as u64 }))
     }
 
-    /// The commit of a store: its mount must still be held and the target still what was judged (H8).
-    fn commit_store(&self, id: &str) -> Result<Value, Fail> {
+    /// The commit of a store: its mount must still be held and the target still what was judged (H8). With a
+    /// `splice`, the parts are restored from the target as read at this commit (SECRET_HANDLES.md, ruling 100), and the
+    /// answer's `size` and `sha256` are those of the bytes that landed. The store is gone afterwards, whatever the
+    /// outcome, except a commit short of the size.
+    fn commit_store(&self, id: &str, splice: Option<&Value>) -> Result<Value, Refusal> {
         let mut stored = {
             let mut st = self.state.lock().unwrap();
             match st.stores.get(id) {
-                None => return fail("UnknownId", format!("no put or store {id:?}")),
+                None => return Err(Fail("UnknownId", format!("no put or store {id:?}")).into()),
                 Some(s) if s.staged.received != s.staged.size => {
                     let (r, n) = (s.staged.received, s.staged.size);
-                    return fail("BadRequest", format!("{r} of the declared {n} bytes arrived"));
+                    return Err(Fail("BadRequest", format!("{r} of the declared {n} bytes arrived")).into());
                 }
                 Some(_) => {}
             }
             let s = st.stores.remove(id).expect("just found");
             match st.mounts.get(&s.mount) {
                 Some(m) if m.session == s.session => m.check()?,
-                _ => return fail("UnknownMount", format!("no mount {:?} in this session", s.mount)),
+                _ => return Err(Fail("UnknownMount", format!("no mount {:?} in this session", s.mount)).into()),
             }
             s
         };
-        let sha256 = stored.commit()?;
-        Ok(json!({ "id": id, "mount": stored.mount, "path": stored.rel, "size": stored.staged.size, "sha256": sha256 }))
+        let (sha256, size) = match Splice::parse(splice, stored.staged.size)? {
+            None => (stored.commit()?, stored.staged.size),
+            Some(sp) => stored.commit_spliced(&sp)?,
+        };
+        Ok(json!({ "id": id, "mount": stored.mount, "path": stored.rel, "size": size, "sha256": sha256 }))
     }
 
     fn remove(&self, a: &Map<String, Value>) -> Result<Value, Fail> {

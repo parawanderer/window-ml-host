@@ -48,6 +48,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
+  "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
   "owners": { "ledger": true, "register": true },                   // ledger false: the table is in memory only; register false over the hub (see "Owners")
   "memory": { "metric": "phys_footprint", "enforcer": "watchdog", "everyMs": 100 },
   "cpu": { "metric": "user+system, with reaped children" } }        // what `cpuMs` counts: measured, never bounded
@@ -506,8 +507,9 @@ fetch   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "basis": {
 store   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "size": 948, "basis": { … }, "cap": 67108864 }
         value: { "id": "s5", "mount": "m4", "path": "src/a.rs", "size": 948, "expiresInMs": 1800000 }
 write   args:  { "id": "s5", "offset": 0, "bytes": { "$bytes": "<base64>" } }              // as for a put
-commit  args:  { "id": "s5" }
-        value: { "id": "s5", "mount": "m4", "path": "src/a.rs", "size": 948, "sha256": "<hex>" }
+commit  args:  { "id": "s5",
+                 "splice": { "parts": [{ "at": 4, "drop": 14, "from": 4, "take": 23 }] } }  // splice optional ("The splice")
+        value: { "id": "s5", "mount": "m4", "path": "src/a.rs", "size": 957, "sha256": "<hex>" }    // of the bytes that landed
 remove  args:  { "session": "…", "mount": "m4", "path": "src/old.rs", "basis": { … } }   value: { "mount": "m4", "path": "src/old.rs", "removed": true }
 rename  args:  { "session": "…", "mount": "m4", "from": "src/a.rs", "to": "src/b.rs", "basis": { … } }
         value: { "mount": "m4", "from": "src/a.rs", "to": "src/b.rs" }
@@ -615,6 +617,30 @@ still be a regular file with one link and the same basis, else `ChangedSinceJudg
 Without one: the rename refuses to replace (as a put's `replace: false` does), and a file that appeared is
 `ChangedSinceJudged` where a put says `Exists`. **The stated residual:** the compare and the rename are two steps and
 no OS call does both, so a writer that lands between them is lost. The window is the two syscalls; nothing closes it.
+
+**The splice** (window-ml
+[`SECRET_HANDLES.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
+value written back to its own file is restored", ruling 100). A store's `commit` may carry `splice: { parts }`, which
+restores bytes of the file the commit replaces into the bytes sent, so a value the model only ever read redacted keeps
+its real bytes when the model writes the file back. No value crosses from the worker: it reads the file with `fetch`,
+finds where the value lies, and sends only offsets. Each part `{ at, drop, from, take }`, in raw-byte offsets, says
+"the `drop` bytes at `at` of the sent bytes become the `take` bytes at `from` of the file". Parts are sorted by `at`, do
+not overlap and lie inside the sent bytes; there are at most 4096; else `BadRequest`, as is a field that is not a
+non-negative integer. A splice is a store's only: on a put's commit it is `BadRequest`, since a put's target is a path
+the worker never read.
+
+The store must carry a basis with a `sha256`: without a basis (a new file) a splice is `BadRequest`, and a basis
+without a hash means a file over the diff cap, which is `EFBIG` with `cap` 1 MiB (`hello.splice.max`). At the commit
+the host opens the target through the held directory with no symlink followed and reads it ONCE, into memory: a target
+gone, replaced, or a symlink now is `ChangedSinceJudged`; one with another link is `HardLinked`; one over 1 MiB is
+`EFBIG`. Its identity, size, mtime and the hash of the bytes read must equal the basis, else `ChangedSinceJudged`. The
+mtime is compared too, so a file touched without a change of content answers `ChangedSinceJudged` and costs the
+worker's one retry. A part whose `from + take` lies past the file is `BadRequest`; a result over the store's `cap` is
+`EFBIG` with the landed size. The result is written to a second temp file from the sent bytes and that buffer alone, so
+no byte of another file, or of this one after the compare, can land; then the compare-and-swap runs as for any commit,
+with its residual. The answer's `size` and `sha256` are those of the bytes that LANDED, not the bytes sent. Every
+refusal leaves the file as it was, removes both temp files and ends the store; no answer or refusal carries a byte of
+the file.
 
 **`remove`** unlinks a regular file whose basis is the one judged (`ChangedSinceJudged` otherwise, a missing file
 included). It is `EROFS` on a read-only mount and `Protected` for a protected name. It is allowed in `attached/`: the
