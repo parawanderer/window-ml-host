@@ -22,11 +22,11 @@
 //!   G. without `create`, a missing folder is `FolderGone`; a workspace that is not a repository gets no write and no
 //!      error; the hello advertises `sessionFolders`.
 //!
-//! Failing-first the Rust way: the branch holds no code yet, so every row is `#[ignore = ...]` and CI stays green. The
-//! fixer removes the attribute as each property holds; an ignored row is a row that has not been answered.
+//! Every row here HOLDS: the fixer removed the `#[ignore]`s once the change answered them, so they are the regression
+//! guard for what the session folder must keep doing, not failing-first rows.
 //!
-//! Four rows already hold on this branch, because no create runs at all yet; they are regression guards for what must
-//! survive the change, not failing-first rows: `a_create_that_fails_part_way_removes_only_what_it_made`,
+//! Four of them held before the change too, because no create ran at all then; they guard what must survive it:
+//! `a_create_that_fails_part_way_removes_only_what_it_made`,
 //! `a_window_ml_files_that_is_a_link_or_a_file_is_refused_and_nothing_is_made_through_it`,
 //! `a_remount_does_not_follow_a_link_named_like_the_session_folder`, and
 //! `a_workspace_that_is_not_a_repository_gets_no_write_and_no_error`.
