@@ -494,7 +494,8 @@ mount   args:  { "session": "chat-7f", "path": "/Users/sb/work/proj", "mode": "r
                  "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2",   // optional: the session's folder
                  "create": true }                             // optional: make that folder (a new session)
         value: { "id": "m4", "path": "/Users/sb/work/proj", "root": "/Users/sb/work", "mode": "rw",
-                 "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2" }
+                 "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2",
+                 "tilde": { "path": "~/work/proj", "root": "~/work" } }  // display only; see "A mount's life"
 unmount args:  { "session": "chat-7f", "mount": "m4" }        value: {}
 stat    args:  { "session": "chat-7f", "mount": "m4", "path": "src/a.rs" }                  // "" is the mount itself
         value: { "mount": "m4", "path": "src/a.rs", "inMount": true, "mode": "rw", "secret": false, "protected": false,
@@ -527,10 +528,13 @@ them all and the worker sets the stamp; the cell never does. This is a stated tr
 **A mount's life.** `mount` allocates an id `m<n>` from the id counter `spawn` and `put` share, and holds the directory
 until one of: `unmount` (which also drops that mount's stores, deleting their temp files); a `configure` after which the
 mount's root is no longer the deepest root holding its path (its protected names were read against that root; a mount
-whose root is still that root stays); or the connection closing. At most 64 mounts per connection (`Busy`). A mount is the realpath of `path`,
-which must be absolute, so a symlink in the given path is followed once, at `mount`, and never again. `mode` is the
-mount's ceiling: on `"ro"` `store`, `remove` and `rename` are `EROFS`. `uploads` names the session's own folder, and
-every `stat` reports `inUploads` and `inAttached` for a path in it (the folder itself included).
+whose root is still that root stays); or the connection closing. At most 64 mounts per connection (`Busy`). A mount is
+the realpath of `path`, which must be absolute, so a symlink in the given path is followed once, at `mount`, and never
+again. `tilde` is `path` and `root` with the host's home written `~` (`"~"` for the home itself), each `null` when it is
+not under the home: for the lines the person reads, since the worker does not know the home. It is display only: no call
+takes it back. `mode` is the mount's ceiling: on `"ro"` `store`, `remove` and `rename` are `EROFS`. `uploads` names the
+session's own folder, and every `stat` reports `inUploads` and `inAttached` for a path in it (the folder itself
+included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
 `window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`); any other string

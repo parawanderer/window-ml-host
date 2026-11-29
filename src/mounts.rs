@@ -266,6 +266,17 @@ pub struct Mount {
     fd: OwnedFd,
     dev_ino: DevIno,
     uploads: Option<Uploads>,
+    /// The path and the root with the host's home written `~`, for the person to read: display only, never read back.
+    tilde: Value,
+}
+
+/// `p` with the home directory written `~`: `None` when `p` is not the home or under it (or no home is known).
+fn tilde_form(p: &Path, home: Option<&Path>) -> Option<String> {
+    let home = home?;
+    let real = home.canonicalize().ok();
+    let rel = [Some(home), real.as_deref()].into_iter().flatten().find_map(|h| p.strip_prefix(h).ok())?;
+    let rel = rel.to_str()?;
+    Some(if rel.is_empty() { "~".into() } else { format!("~/{rel}") })
 }
 
 /// Where a walk to a path's last component ended.
@@ -315,7 +326,8 @@ impl Mount {
         let root = put::root_of(&real, limits.roots).cloned().expect("in a root: checked above");
         let fd = put::open_parent(&real).map_err(|e| Fail("MountRefused", e.to_string()))?;
         let held = dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?);
-        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None };
+        let tilde = json!({ "path": tilde_form(&real, limits.home), "root": tilde_form(&root, limits.home) });
+        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None, tilde };
         let mut made = Made::default();
         if let (Some(u), Some(name)) = (uploads, folder) {
             match m.session_dir(u, name, create, &mut made) {
@@ -382,7 +394,7 @@ impl Mount {
     /// The mount's facts as `mount` answers them.
     pub fn json(&self) -> Value {
         json!({ "id": self.id, "path": self.path, "root": self.root, "mode": self.mode(),
-                "uploads": self.uploads.as_ref().map(|u| &u.rel) })
+                "uploads": self.uploads.as_ref().map(|u| &u.rel), "tilde": self.tilde })
     }
 
     fn mode(&self) -> &'static str {
@@ -1167,6 +1179,16 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn the_tilde_form_writes_the_home_as_a_tilde_and_nothing_else() {
+        let home = Some(Path::new("/Users/p"));
+        assert_eq!(tilde_form(Path::new("/Users/p/git/proj"), home).as_deref(), Some("~/git/proj"));
+        assert_eq!(tilde_form(Path::new("/Users/p"), home).as_deref(), Some("~"));
+        assert_eq!(tilde_form(Path::new("/Users/pq/x"), home), None, "by component, not by prefix");
+        assert_eq!(tilde_form(Path::new("/srv/x"), home), None);
+        assert_eq!(tilde_form(Path::new("/Users/p/x"), None), None);
     }
 
     #[test]
