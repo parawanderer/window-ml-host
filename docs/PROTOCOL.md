@@ -46,6 +46,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "credentials": ["github"],                                        // the credential providers a `spawn` may name (see "A credentialed call"); [] where the sandbox cannot hold the profile (Linux without Landlock) and over the hub; an older host has no such field
   "put": { "max": 67108864 },                                       // this host answers `put`, `write` and `commit`; `max` is the most bytes one put may declare; `null` over the hub, where the three are refused; an older host has no such field
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
+  "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
   "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
@@ -490,8 +491,11 @@ calls below are `Refused` with `reason: "scope"`, before their arguments are rea
 
 ```jsonc
 mount   args:  { "session": "chat-7f", "path": "/Users/sb/work/proj", "mode": "rw",         // "rw" | "ro"
-                 "uploads": "uploads" }                       // optional: the uploads folder, relative to the mount
-        value: { "id": "m4", "path": "/Users/sb/work/proj", "root": "/Users/sb/work", "mode": "rw", "uploads": "uploads" }
+                 "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2",   // optional: the session's folder
+                 "create": true }                             // optional: make that folder (a new session)
+        value: { "id": "m4", "path": "/Users/sb/work/proj", "root": "/Users/sb/work", "mode": "rw",
+                 "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2",
+                 "tilde": { "path": "~/work/proj", "root": "~/work" } }  // display only; see "A mount's life"
 unmount args:  { "session": "chat-7f", "mount": "m4" }        value: {}
 stat    args:  { "session": "chat-7f", "mount": "m4", "path": "src/a.rs" }                  // "" is the mount itself
         value: { "mount": "m4", "path": "src/a.rs", "inMount": true, "mode": "rw", "secret": false, "protected": false,
@@ -524,12 +528,38 @@ them all and the worker sets the stamp; the cell never does. This is a stated tr
 **A mount's life.** `mount` allocates an id `m<n>` from the id counter `spawn` and `put` share, and holds the directory
 until one of: `unmount` (which also drops that mount's stores, deleting their temp files); a `configure` after which the
 mount's root is no longer the deepest root holding its path (its protected names were read against that root; a mount
-whose root is still that root stays); or the connection closing. At most 64 mounts per connection (`Busy`). A mount is the realpath of `path`,
-which must be absolute, so a symlink in the given path is followed once, at `mount`, and never again. `mode` is the
-mount's ceiling: on `"ro"` `store`, `remove` and `rename` are `EROFS`. `uploads` names a directory of the mount holding
-a directory `attached/`; both are held by device and inode, and every `stat` reports `inUploads` and `inAttached` for a
-path in them (the folder itself included). An `uploads` that is not a directory
-with an `attached/` inside is `MountRefused`.
+whose root is still that root stays); or the connection closing. At most 64 mounts per connection (`Busy`). A mount is
+the realpath of `path`, which must be absolute, so a symlink in the given path is followed once, at `mount`, and never
+again. `tilde` is `path` and `root` with the host's home written `~` (`"~"` for the home itself), each `null` when it is
+not under the home: for the lines the person reads, since the worker does not know the home. It is display only: no call
+takes it back. `mode` is the mount's ceiling: on `"ro"` `store`, `remove` and `rename` are `EROFS`. `uploads` names the
+session's own folder, and every `stat` reports `inUploads` and `inAttached` for a path in it (the folder itself
+included).
+
+**The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
+`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`); any other string
+is `BadRequest`, with or without `create`. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
+are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of
+those places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and
+`attached/` are held by device and inode from that mount on (H6), a remade one included.
+
+- **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then the session's folder with
+  `mkdirat`, then `attached/` and `agent/` in it. A session's folder that is already there, whatever it is, is `Exists`
+  and is not adopted: the worker picks the name's next suffix (`-2`, `-3`) and asks again. A call that fails part-way,
+  or is refused after the folder was made (`Busy`, an overlap), removes the directories it made, each only while
+  empty. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
+- **Without `create`** the call mounts the session's existing folder again. A missing `window-ml-files/` or session's
+  folder is `FolderGone`: the worker makes a new folder and tells the person the old one is gone. A missing `attached/`
+  or `agent/` is remade, empty (on a `"ro"` mount, `EROFS` instead).
+- **The exclude line.** Only a `create` that succeeds, and only when the line is absent, appends to the `info/exclude`
+  git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
+  work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
+  `/sub/window-ml-files/` for one at `sub`. It is best effort and never fails the mount. No line is written outside a
+  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when there is no
+  `info/` (never created, so a gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not
+  a writable regular file of at most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
+  `info/exclude` in an existing `info/` is created (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0644). A remount never writes the
+  line, even after the person removed it.
 
 **What `mount` refuses**, whatever a policy would say (`MountRefused`, the message naming the path it ran into). Every
 check is on the realpath, and "overlaps" means at, under or above:
@@ -900,7 +930,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 
 | Code | When |
 | --- | --- |
-| `BadRequest` | malformed message, unknown call, a field of the wrong type |
+| `BadRequest` | malformed message, unknown call, a field of the wrong type; `mount`: an `uploads` that is not `window-ml-files/<name>`, or `create` without one |
 | `NotConfigured` | `spawn`, `glob` or `mount` before `configure` |
 | `BadRoot` | a root that is not an absolute existing directory, or is `/` |
 | `ProgramNotFound` | `argv[0]` not found on `PATH`, or not an executable file |
@@ -923,14 +953,15 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `IsSymlink` | `put`/`commit`: the target is a symbolic link; a mount call: a symlink on the path or as the file operated on |
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
 | `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
-| `Exists` | `commit` without `replace`: a file is at the target now; `rename`: the destination exists |
+| `Exists` | `commit` without `replace`: a file is at the target now; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
+| `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
-| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a bad `uploads` |
+| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs |
 | `UnknownMount` | a mount call naming a mount this session does not hold (another session's included), a `commit` whose mount is gone, or a `spawn` whose `files` names one |
 | `MountReplaced` | a mount call whose mount path no longer names the folder held (H3) |
 | `ChangedSinceJudged` | `fetch`/`store`/`commit`/`remove`/`rename`: the file is not what the `basis` judged (absent, different, or no basis where one is needed); a `store`'s target appeared or changed before its commit |
-| `EROFS` | `store`/`remove`/`rename` on a read-only mount |
+| `EROFS` | `store`/`remove`/`rename` on a read-only mount; `mount` on `"ro"` with `create`, or a remount that would remake `attached/` or `agent/` |
 | `EFBIG` | `fetch` of a file, or `store` of a `size`, over `cap`; the error also carries `size` and `cap` (bytes) beside `code` and `message` |
 | `InAttached` | `store`/`rename` into or out of a directory the mount's `uploads` names `attached/` (`remove` is allowed there); a `spawn` whose path with `role: "write"` lies in one |
 | `HardLinked` | `store` replacing a file that has another name |

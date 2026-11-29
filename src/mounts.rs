@@ -5,7 +5,7 @@
 //! back the `basis` it judged on, which a write compares before it lands (docs/PROTOCOL.md, "Mounts").
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -39,6 +40,15 @@ pub const MAX_REL: usize = 4096;
 pub const MAX_SESSION: usize = 256;
 /// The most mounts one connection holds.
 pub const MAX_MOUNTS: usize = 64;
+/// The folder every session's own folder lives in, at the top of a mount (FILE_ATTACHMENTS.md, "One folder per
+/// session").
+pub const SESSIONS: &str = "window-ml-files";
+/// The folders inside a session's folder: the uploads as they were given, and what the agent writes.
+const SESSION_SUBDIRS: [&str; 2] = ["attached", "agent"];
+/// The mode the host makes those directories with (0755), before the umask.
+const DIR_MODE: Mode = Mode::RWXU.union(Mode::RGRP).union(Mode::XGRP).union(Mode::ROTH).union(Mode::XOTH);
+/// The largest `info/exclude` the host reads to look for its line; a larger one gets no line.
+const MAX_EXCLUDE: u64 = 1 << 20;
 
 fn fail<T>(code: &'static str, msg: impl Into<String>) -> Result<T, Fail> {
     Err(Fail(code, msg.into()))
@@ -164,11 +174,85 @@ fn dev_ino(st: &Stat) -> DevIno {
     (st.st_dev as u64, st.st_ino as u64)
 }
 
-/// The uploads folder of a mount, and its frozen `attached/`, held by device and inode.
+/// The uploads folder of a mount (the session's folder), the sessions folder holding it, and its frozen `attached/`,
+/// held by device and inode.
 struct Uploads {
     rel: String,
+    sessions: DevIno,
     dir: DevIno,
     attached: DevIno,
+}
+
+/// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`. Anything else is
+/// `BadRequest`, on a create and on a remount alike.
+pub fn session_folder(u: &str) -> Result<&str, Fail> {
+    let shape = || fail("BadRequest", format!("uploads {u:?} is {SESSIONS}/<the session's folder>"));
+    if u.is_empty() {
+        return shape();
+    }
+    match rel_parts(u, false)?.as_slice() {
+        [SESSIONS, name] => Ok(name),
+        _ => shape(),
+    }
+}
+
+/// The directories one `mount` made, oldest first, so a call that fails after making them removes them again.
+#[derive(Default)]
+pub struct Made(Vec<(OwnedFd, String)>);
+
+impl Made {
+    /// Removes what the call made, newest first, each only while it is empty: nothing the person put there goes.
+    pub fn undo(self) {
+        for (dir, name) in self.0.into_iter().rev() {
+            let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test hook for a failure no outside shape can force: `Some(k)` fails the k-th next directory the host makes.
+    static FAIL_MAKE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes directory `name` in `dir` and opens it, never through a symlink, recording it in `made`.
+fn make_dir(dir: &OwnedFd, name: &str, made: &mut Made) -> io::Result<OwnedFd> {
+    #[cfg(test)]
+    if FAIL_MAKE.with(|f| match f.get() {
+        Some(0) => {
+            f.set(None);
+            true
+        }
+        k => {
+            f.set(k.map(|k| k - 1));
+            false
+        }
+    }) {
+        return Err(io::Error::other("the test hook failed this mkdir"));
+    }
+    rustix::fs::mkdirat(dir, name, DIR_MODE)?;
+    made.0.push((dir.try_clone()?, name.to_string()));
+    Ok(rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty())?)
+}
+
+/// Opens directory `name` in `dir` as part of a session folder's layout: `None` when nothing is there. A symlink (a
+/// dangling one included), a file or anything else in its place is `MountRefused`: the folder is never reached through
+/// a link, and never adopted from a name that is not a directory.
+fn layout_dir(dir: &OwnedFd, name: &str, shown: &str) -> Result<Option<OwnedFd>, Fail> {
+    match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(Fail(
+            "MountRefused",
+            match put::kind_at(dir, name) {
+                Ok(put::Kind::Symlink) => {
+                    format!("{shown} is a symlink: a session's folder is never reached through one")
+                }
+                Ok(put::Kind::Dir) | Err(_) => format!("{shown} cannot be opened: {e}"),
+                Ok(_) => format!("{shown} is not a directory"),
+            },
+        )),
+    }
 }
 
 /// A directory a session mounted.
@@ -182,6 +266,17 @@ pub struct Mount {
     fd: OwnedFd,
     dev_ino: DevIno,
     uploads: Option<Uploads>,
+    /// The path and the root with the host's home written `~`, for the person to read: display only, never read back.
+    tilde: Value,
+}
+
+/// `p` with the home directory written `~`: `None` when `p` is not the home or under it (or no home is known).
+fn tilde_form(p: &Path, home: Option<&Path>) -> Option<String> {
+    let home = home?;
+    let real = home.canonicalize().ok();
+    let rel = [Some(home), real.as_deref()].into_iter().flatten().find_map(|h| p.strip_prefix(h).ok())?;
+    let rel = rel.to_str()?;
+    Some(if rel.is_empty() { "~".into() } else { format!("~/{rel}") })
 }
 
 /// Where a walk to a path's last component ended.
@@ -196,19 +291,30 @@ pub struct Walked {
 const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 impl Mount {
-    /// Holds `given` (an absolute path) as a mount, refusing what [`mount_refusal`] refuses and an `uploads` folder
-    /// that is not a directory with `attached/` inside.
+    /// Holds `given` (an absolute path) as a mount, refusing what [`mount_refusal`] refuses. With `uploads`, the
+    /// session's folder is held too: `create` makes it (refused as `Exists` when it is there already), a remount
+    /// requires it (`FolderGone` when it is not) and remakes a missing `attached/` or `agent/`. What the call made is
+    /// returned, for the caller to remove if it fails the mount after this.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         id: String,
         session: String,
         given: &str,
         writable: bool,
         uploads: Option<&str>,
+        create: bool,
         limits: &Limits,
         others: &[&Path],
-    ) -> Result<Mount, Fail> {
+    ) -> Result<(Mount, Made), Fail> {
         if given.contains('\0') || !Path::new(given).is_absolute() {
             return fail("BadRequest", "path is an absolute path with no NUL");
+        }
+        let folder = uploads.map(session_folder).transpose()?;
+        if create && folder.is_none() {
+            return fail("BadRequest", "create names the folder it makes: give uploads");
+        }
+        if create && !writable {
+            return fail("EROFS", "a read-only mount makes no folder: create is a write");
         }
         let real = match Path::new(given).canonicalize() {
             Ok(p) if p.is_dir() => p,
@@ -220,26 +326,75 @@ impl Mount {
         let root = put::root_of(&real, limits.roots).cloned().expect("in a root: checked above");
         let fd = put::open_parent(&real).map_err(|e| Fail("MountRefused", e.to_string()))?;
         let held = dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?);
-        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None };
-        if let Some(u) = uploads {
-            let refused = |why: &str| Fail("MountRefused", format!("uploads {u:?} {why}"));
-            let parts = rel_parts(u, true)?;
-            let dir = m.open_dir(&parts).map_err(|_| refused("is not a directory in the mount"))?;
-            let attached = rustix::fs::openat(&dir, "attached", DIR_FLAGS, Mode::empty())
-                .map_err(|_| refused("has no attached/ directory"))?;
-            m.uploads = Some(Uploads {
-                rel: u.to_string(),
-                dir: dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?),
-                attached: dev_ino(&rustix::fs::fstat(&attached).map_err(io_fail)?),
-            });
+        let tilde = json!({ "path": tilde_form(&real, limits.home), "root": tilde_form(&root, limits.home) });
+        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None, tilde };
+        let mut made = Made::default();
+        if let (Some(u), Some(name)) = (uploads, folder) {
+            match m.session_dir(u, name, create, &mut made) {
+                Ok(held) => m.uploads = Some(held),
+                Err(f) => {
+                    made.undo();
+                    return Err(f);
+                }
+            }
         }
-        Ok(m)
+        Ok((m, made))
+    }
+
+    /// The session's folder `window-ml-files/<name>` and its two folders, made or found, each held by device and inode
+    /// (H6): what the walk is held to from this mount on, a remade folder included.
+    fn session_dir(&self, u: &str, name: &str, create: bool, made: &mut Made) -> Result<Uploads, Fail> {
+        let top = self.top()?;
+        let gone = || Fail("FolderGone", format!("{u} is gone: the session needs a new folder (create)"));
+        let failed = |what: &str, e: io::Error| Fail("Failed", format!("{what} could not be made: {e}"));
+        let sessions = match layout_dir(&top, SESSIONS, SESSIONS)? {
+            Some(fd) => fd,
+            None if !create => return Err(gone()),
+            // Made by another session in the meantime: the sessions folder is shared, so opening it adopts nothing.
+            None => match make_dir(&top, SESSIONS, made) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    layout_dir(&top, SESSIONS, SESSIONS)?.ok_or_else(|| failed(SESSIONS, e))?
+                }
+                r => r.map_err(|e| failed(SESSIONS, e))?,
+            },
+        };
+        let dir = if create {
+            match make_dir(&sessions, name, made) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return fail("Exists", format!("{u} already exists"));
+                }
+                r => r.map_err(|e| failed(u, e))?,
+            }
+        } else {
+            layout_dir(&sessions, name, u)?.ok_or_else(gone)?
+        };
+        let mut attached = None;
+        for sub in SESSION_SUBDIRS {
+            let shown = format!("{u}/{sub}");
+            let fd = match layout_dir(&dir, sub, &shown)? {
+                Some(fd) => fd,
+                None if !self.writable => {
+                    return fail("EROFS", format!("{shown} is missing, and a read-only mount does not remake it"));
+                }
+                // A create makes both; a remount remakes one the person deleted, empty.
+                None => make_dir(&dir, sub, made).map_err(|e| failed(&shown, e))?,
+            };
+            if sub == "attached" {
+                attached = Some(dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?));
+            }
+        }
+        Ok(Uploads {
+            rel: u.to_string(),
+            sessions: dev_ino(&rustix::fs::fstat(&sessions).map_err(io_fail)?),
+            dir: dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?),
+            attached: attached.expect("attached is one of the two"),
+        })
     }
 
     /// The mount's facts as `mount` answers them.
     pub fn json(&self) -> Value {
         json!({ "id": self.id, "path": self.path, "root": self.root, "mode": self.mode(),
-                "uploads": self.uploads.as_ref().map(|u| &u.rel) })
+                "uploads": self.uploads.as_ref().map(|u| &u.rel), "tilde": self.tilde })
     }
 
     fn mode(&self) -> &'static str {
@@ -262,9 +417,11 @@ impl Mount {
     pub fn uploads_dir(&self) -> Result<Option<PathBuf>, Fail> {
         let Some(u) = &self.uploads else { return Ok(None) };
         let dir = self.path.join(&u.rel);
-        match rustix::fs::lstat(&dir) {
-            Ok(st) if dev_ino(&st) == u.dir => Ok(Some(dir)),
-            _ => fail("MountReplaced", format!("{} is no longer the uploads folder of {}", dir.display(), self.id)),
+        let held = |p: &Path, di: DevIno| rustix::fs::lstat(p).is_ok_and(|st| dev_ino(&st) == di);
+        if held(&self.path.join(SESSIONS), u.sessions) && held(&dir, u.dir) {
+            Ok(Some(dir))
+        } else {
+            fail("MountReplaced", format!("{} is no longer the uploads folder of {}", dir.display(), self.id))
         }
     }
 
@@ -861,6 +1018,66 @@ impl Read for ReadAt<'_> {
     }
 }
 
+// --- the exclude line ---
+
+/// The line that keeps the session folders out of git, for a mount at `mount` in the work tree whose top is `top`: the
+/// folder's path from the top, anchored, every gitignore metacharacter escaped. `None` when the mount is not under
+/// `top`, or a name in the path cannot be written on one line or is not UTF-8.
+fn exclude_line(top: &Path, mount: &Path) -> Option<String> {
+    let mut line = String::from("/");
+    for c in mount.strip_prefix(top).ok()?.components() {
+        let name = c.as_os_str().to_str().filter(|n| !n.contains(['\n', '\r']))?;
+        for ch in name.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '!' | '#' | ' ') {
+                line.push('\\');
+            }
+            line.push(ch);
+        }
+        line.push('/');
+    }
+    Some(format!("{line}{SESSIONS}/"))
+}
+
+/// Writes the exclude line for a mount whose session folder a create just made (FILE_ATTACHMENTS.md, "`.git/info/
+/// exclude`"), when the line is absent. Best effort, never a refusal: no repository, a `.git` or gitfile that does not
+/// resolve, a symlink anywhere on the way, no `info/` (never created, so a gitfile cannot aim the host at a directory
+/// of its choosing), or an exclude that is not a writable regular file all mean no line. The file is the one git
+/// reads: the COMMON directory's, for a linked worktree.
+pub fn exclude_sessions(mount: &Path) {
+    let Some(repo) = gitconfig::inspect(mount) else { return };
+    let (Some(common), Some(line)) = (repo.common_dir.as_deref(), exclude_line(&repo.root, mount)) else { return };
+    let _ = append_exclude(common, &line);
+}
+
+fn append_exclude(common: &Path, line: &str) -> io::Result<()> {
+    let common = put::open_parent(common)?;
+    let info = rustix::fs::openat(&common, "info", DIR_FLAGS, Mode::empty())?;
+    let flags = OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::openat(&info, "exclude", flags, Mode::empty()) {
+        Err(Errno::NOENT) => {
+            rustix::fs::openat(&info, "exclude", flags | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(0o644))?
+        }
+        r => r?,
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > MAX_EXCLUDE {
+        return Ok(());
+    }
+    let mut f = File::from(fd);
+    let mut text = Vec::new();
+    (&f).take(MAX_EXCLUDE).read_to_end(&mut text)?;
+    if text.split(|b| *b == b'\n').any(|l| l.trim_ascii_end() == line.as_bytes()) {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(line.as_bytes());
+    out.push(b'\n');
+    f.write_all(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +1126,82 @@ mod tests {
         let only = [PathBuf::from("/Users/p/git")];
         let l2 = limits(&only, home);
         assert!(mount_refusal(Path::new("/Users/p/docs"), &l2, &[]).is_some(), "outside every root");
+    }
+
+    // --- the session folder ---
+
+    #[test]
+    fn a_create_that_fails_at_any_mkdir_removes_every_directory_it_made_and_nothing_else() {
+        // The four directories a create makes, in order: window-ml-files, the session's folder, attached, agent. A
+        // failure at each leaves the mount's directory as it was, and another session's folder where it was.
+        for other in [false, true] {
+            for k in 0..4usize {
+                let d = tempfile::tempdir().unwrap();
+                let proj = d.path().canonicalize().unwrap();
+                if other {
+                    std::fs::create_dir_all(proj.join("window-ml-files/other/attached")).unwrap();
+                }
+                let roots = [proj.clone()];
+                let l = Limits { reserved: vec![], home: None, forbidden: vec![], roots: &roots };
+                // With window-ml-files already there, the create makes only the last three.
+                let at = if other { k.checked_sub(1) } else { Some(k) };
+                let Some(at) = at else { continue };
+                FAIL_MAKE.with(|f| f.set(Some(at)));
+                let given = proj.to_str().unwrap();
+                let r = Mount::open("m1".into(), "s".into(), given, true, Some("window-ml-files/s1"), true, &l, &[]);
+                FAIL_MAKE.with(|f| f.set(None));
+                assert!(r.is_err(), "the hook failed mkdir {k} (other: {other})");
+                let left: Vec<_> = walkdir(&proj);
+                let want: Vec<String> = if other {
+                    vec!["window-ml-files", "window-ml-files/other", "window-ml-files/other/attached"]
+                } else {
+                    vec![]
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
+                assert_eq!(left, want, "mkdir {k} failed (other: {other})");
+            }
+        }
+    }
+
+    fn walkdir(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                if p.is_dir() {
+                    todo.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_tilde_form_writes_the_home_as_a_tilde_and_nothing_else() {
+        let home = Some(Path::new("/Users/p"));
+        assert_eq!(tilde_form(Path::new("/Users/p/git/proj"), home).as_deref(), Some("~/git/proj"));
+        assert_eq!(tilde_form(Path::new("/Users/p"), home).as_deref(), Some("~"));
+        assert_eq!(tilde_form(Path::new("/Users/pq/x"), home), None, "by component, not by prefix");
+        assert_eq!(tilde_form(Path::new("/srv/x"), home), None);
+        assert_eq!(tilde_form(Path::new("/Users/p/x"), None), None);
+    }
+
+    #[test]
+    fn the_exclude_line_is_the_folders_path_from_the_top_with_every_metacharacter_escaped() {
+        let top = Path::new("/w");
+        assert_eq!(exclude_line(top, Path::new("/w")).as_deref(), Some("/window-ml-files/"));
+        assert_eq!(exclude_line(top, Path::new("/w/a/b")).as_deref(), Some("/a/b/window-ml-files/"));
+        assert_eq!(
+            exclude_line(top, Path::new("/w/a[b]/#c/!d/e f/g*?\\h")).as_deref(),
+            Some("/a\\[b\\]/\\#c/\\!d/e\\ f/g\\*\\?\\\\h/window-ml-files/")
+        );
+        assert_eq!(exclude_line(top, Path::new("/w/a\nb")), None, "a name with a newline gets no line");
+        assert_eq!(exclude_line(top, Path::new("/elsewhere")), None);
     }
 
     // --- the basis ---

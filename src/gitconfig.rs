@@ -22,6 +22,9 @@ pub struct RepoConfig {
     /// The repository's own git directory (a linked worktree's, for one), resolved: what the host's own git queries
     /// name as `GIT_DIR` (src/gitfacts.rs). `None` when it could not be found, which makes `runs_code` true.
     pub git_dir: Option<PathBuf>,
+    /// The common git directory, resolved: a linked worktree's `commondir`, else the git directory itself. Where git
+    /// reads `info/exclude` from. `None` when it could not be found.
+    pub common_dir: Option<PathBuf>,
 }
 
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
@@ -35,7 +38,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             md => Some((a.to_path_buf(), p, md)),
         }
     })?;
-    let mut r = RepoConfig { root: root.clone(), runs_code: false, reasons: vec![], git_dir: None };
+    let mut r = RepoConfig { root: root.clone(), runs_code: false, reasons: vec![], git_dir: None, common_dir: None };
     let mut flag = |why: String| {
         r.runs_code = true;
         r.reasons.push(why);
@@ -108,6 +111,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         }
     }
     r.git_dir = git_dir;
+    r.common_dir = common.canonicalize().ok();
     Some(r)
 }
 
