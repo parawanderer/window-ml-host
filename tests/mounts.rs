@@ -1307,3 +1307,183 @@ fn a_splice_on_a_puts_commit_is_a_bad_request() {
     assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
     e.h.close();
 }
+
+// --- red team (e4): what a hostile or racing client must NOT get from a splice -----------------------------------
+
+/// A project with the file in a SUBdirectory, so its parent can be swapped without touching the mount root.
+fn splice_sub_env() -> (Env, String, Value) {
+    let mut e = Env::new();
+    std::fs::create_dir(e.proj.join("sub")).unwrap();
+    std::fs::write(e.proj.join("sub/p.env"), format!("KEY={SECRET}\nother=1\n")).unwrap();
+    let m = e.mount("s1");
+    let b = e.basis(&m, "sub/p.env");
+    (e, m, b)
+}
+
+#[test]
+fn two_stores_on_one_p_commit_in_either_order_and_the_second_is_changed_since_judged() {
+    // Both were judged against the same P, so whichever lands first changes what the other judged.
+    for first in ["a", "b"] {
+        let (mut e, m, b) = splice_env();
+        let sent = b"KEY=[REDACTED:KEY]\n";
+        let a = e.begin(&m, "p.env", &b, sent).unwrap();
+        let c = e.begin(&m, "p.env", &b, sent).unwrap();
+        let (one, two) = if first == "a" { (a, c) } else { (c, a) };
+        e.h.ok("commit", json!({ "id": one, "splice": { "parts": value_part(14) } }));
+        let before = std::fs::read(e.proj.join("p.env")).unwrap();
+        let r = e.h.raw("commit", json!({ "id": two, "splice": { "parts": value_part(14) } })).unwrap_err();
+        assert_refused_untouched(&e, &r, "ChangedSinceJudged", &before);
+        e.h.close();
+    }
+}
+
+#[test]
+fn p_parent_swapped_after_the_store_takes_none_of_the_new_files_bytes() {
+    let (mut e, m, b) = splice_sub_env();
+    let id = e.begin(&m, "sub/p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    // The held parent is what was judged: move it aside and put a same-shaped decoy where the path now points.
+    let old = e.proj.join("sub-old");
+    std::fs::rename(e.proj.join("sub"), &old).unwrap();
+    std::fs::create_dir(e.proj.join("sub")).unwrap();
+    let decoy = format!("KEY={}\n", "x".repeat(SECRET.len()));
+    std::fs::write(e.proj.join("sub/p.env"), &decoy).unwrap();
+    let r = e.h.ok("commit", json!({ "id": id, "splice": { "parts": value_part(14) } }));
+    let landed = format!("KEY={SECRET}\n");
+    assert_eq!(std::fs::read(old.join("p.env")).unwrap(), landed.as_bytes(), "{r}");
+    assert_eq!(std::fs::read(e.proj.join("sub/p.env")).unwrap(), decoy.as_bytes(), "{r}");
+    assert!(!r.to_string().contains(SECRET), "{r}");
+    e.h.close();
+}
+
+#[test]
+fn p_removed_after_the_store_is_changed_since_judged_and_nothing_is_created() {
+    let (mut e, m, b) = splice_env();
+    let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    std::fs::remove_file(e.proj.join("p.env")).unwrap();
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+    assert_eq!(code_of(&r), "ChangedSinceJudged", "{r}");
+    assert!(!r.to_string().contains(SECRET), "{r}");
+    assert!(!e.proj.join("p.env").exists(), "a splice is not a create");
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
+
+#[test]
+fn p_replaced_by_a_directory_or_a_fifo_is_refused_without_blocking() {
+    for kind in ["dir", "fifo"] {
+        let (mut e, m, b) = splice_env();
+        let p = e.proj.join("p.env");
+        let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        if kind == "dir" {
+            std::fs::create_dir(&p).unwrap();
+        } else {
+            let ok = std::process::Command::new("mkfifo").arg(&p).status().map(|s| s.success()).unwrap_or(false);
+            if !ok {
+                e.h.close();
+                continue;
+            }
+        }
+        let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+        assert_eq!(code_of(&r), "ChangedSinceJudged", "{kind}: {r}");
+        assert!(!r.to_string().contains(SECRET), "{kind}: {r}");
+        assert!(std::fs::symlink_metadata(&p).is_ok(), "{kind}: P is left as it was");
+        assert!(leftovers(&e.proj).is_empty(), "{kind}: {:?}", leftovers(&e.proj));
+        e.h.close();
+    }
+}
+
+#[test]
+fn a_part_with_an_extreme_offset_is_a_bad_request_and_never_panics() {
+    let n = SECRET.len();
+    let bad = [
+        ("at", json!({ "parts": [{ "at": u64::MAX, "drop": 0, "from": 4, "take": 1 }] })),
+        ("drop", json!({ "parts": [{ "at": 0, "drop": u64::MAX, "from": 4, "take": 1 }] })),
+        ("from", json!({ "parts": [{ "at": 4, "drop": 14, "from": u64::MAX, "take": 1 }] })),
+        ("take", json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": u64::MAX }] })),
+        ("from and take", json!({ "parts": [{ "at": 4, "drop": 14, "from": u64::MAX - 1, "take": 2 }] })),
+        ("a second part inside the first", json!({ "parts": [{ "at": 4, "drop": 14, "from": 4, "take": n }, { "at": 4, "drop": 0, "from": 0, "take": 0 }] })),
+    ];
+    for (_what, splice) in bad {
+        let (mut e, m, b) = splice_env();
+        let before = std::fs::read(e.proj.join("p.env")).unwrap();
+        let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+        let r = e.h.raw("commit", json!({ "id": id, "splice": splice })).unwrap_err();
+        assert_refused_untouched(&e, &r, "BadRequest", &before);
+        e.h.close();
+    }
+}
+
+#[test]
+fn a_splice_short_of_the_sent_bytes_is_refused_and_the_store_still_commits() {
+    let (mut e, m, b) = splice_env();
+    let before = std::fs::read(e.proj.join("p.env")).unwrap();
+    let sent = b"KEY=[REDACTED:KEY]\n";
+    let f = e.h.ok("store", json!({ "mount": m, "session": "s1", "path": "p.env", "size": sent.len(), "basis": b }));
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("write", json!({ "id": id, "offset": 0, "bytes": b64(&sent[..5]) }));
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": value_part(14) } })).unwrap_err();
+    assert_eq!(code_of(&r), "BadRequest", "{r}");
+    assert!(!r.to_string().contains(SECRET), "{r}");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), before, "a refused commit does not touch P");
+    // The refusal is about the byte count, not the store: the rest arrives and the splice lands P's own bytes.
+    e.h.ok("write", json!({ "id": id, "offset": 5, "bytes": b64(&sent[5..]) }));
+    e.h.ok("commit", json!({ "id": id, "splice": { "parts": value_part(14) } }));
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), format!("KEY={SECRET}\n").as_bytes());
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
+
+#[test]
+fn a_store_judged_against_another_files_basis_is_refused_and_stages_nothing() {
+    let (mut e, m, _) = splice_env();
+    std::fs::copy(e.proj.join("p.env"), e.proj.join("q.env")).unwrap();
+    let q = e.basis(&m, "q.env");
+    let before = std::fs::read(e.proj.join("p.env")).unwrap();
+    // q holds the same bytes and is a different file. A basis names one file: a store against a sibling's stat must
+    // never be accepted, or the splice would restore whatever that sibling held.
+    let r = e
+        .h
+        .raw("store", json!({ "mount": m, "session": "s1", "path": "p.env", "size": 19, "basis": q }))
+        .unwrap_err();
+    assert_eq!(code_of(&r), "ChangedSinceJudged", "{r}");
+    assert!(!r.to_string().contains(SECRET), "{r}");
+    assert_eq!(std::fs::read(e.proj.join("p.env")).unwrap(), before);
+    assert!(leftovers(&e.proj).is_empty(), "{:?}", leftovers(&e.proj));
+    e.h.close();
+}
+
+#[test]
+fn a_splice_answer_carries_offsets_outcomes_and_a_hash_never_p_bytes() {
+    let (mut e, m, b) = splice_env();
+    let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    let r = e.h.ok("commit", json!({ "id": id, "splice": { "parts": value_part(14) } }));
+    let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+    let mut want = vec!["id", "mount", "path", "sha256", "size"];
+    let mut got: Vec<&String> = keys;
+    want.sort();
+    got.sort();
+    assert_eq!(got, want, "{r}");
+    assert!(!r.to_string().contains(SECRET), "the answer carries P's bytes: {r}");
+    e.h.close();
+}
+
+#[test]
+fn a_part_carrying_a_bytes_field_never_uses_it() {
+    // The wire's part is offsets only. Whatever the parser does with an extra field, its bytes must not land: the
+    // offsets alone decide the content.
+    let (mut e, m, b) = splice_env();
+    let id = e.begin(&m, "p.env", &b, b"KEY=[REDACTED:KEY]\n").unwrap();
+    let mut part = value_part(14);
+    part[0]["bytes"] = b64(b"AAAAAAAAAAAAAAAAAAAAAA");
+    let r = e.h.raw("commit", json!({ "id": id, "splice": { "parts": part } }));
+    let landed = std::fs::read(e.proj.join("p.env")).unwrap();
+    match r {
+        Ok(v) => assert_eq!(landed, format!("KEY={SECRET}\n").as_bytes(), "the offsets decide the bytes: {v}"),
+        Err(e) => {
+            assert_eq!(code_of(&e), "BadRequest", "{e}");
+            assert_eq!(landed, format!("KEY={SECRET}\nother=1\n").as_bytes(), "a refusal leaves P as it was");
+        }
+    }
+    e.h.close();
+}
