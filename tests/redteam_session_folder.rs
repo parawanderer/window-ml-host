@@ -353,7 +353,6 @@ const UP: &str = "window-ml-files/s1";
 // --- A. the exclude line lands where git reads it ---
 
 #[test]
-#[ignore = "H16a: mount `create` and the exclude writer are not built yet"]
 fn a_create_in_a_worktree_excludes_the_folder_where_git_reads_it() {
     if !have_git() {
         return;
@@ -385,7 +384,6 @@ fn a_create_in_a_worktree_excludes_the_folder_where_git_reads_it() {
 }
 
 #[test]
-#[ignore = "H16a: the exclude line's content is not built yet"]
 fn the_exclude_line_names_the_folder_from_the_worktree_top() {
     if !have_git() {
         return;
@@ -424,7 +422,6 @@ fn the_exclude_line_names_the_folder_from_the_worktree_top() {
 }
 
 #[test]
-#[ignore = "H16a: the exclude writer is not built yet"]
 fn a_remount_writes_no_exclude_line_even_after_the_line_was_removed() {
     if !have_git() {
         return;
@@ -458,7 +455,6 @@ fn a_remount_writes_no_exclude_line_even_after_the_line_was_removed() {
 // --- B. an untrusted .git gets no write outside the repository ---
 
 #[test]
-#[ignore = "H16a: create writes no exclude line yet"]
 fn a_dotgit_symlink_gets_no_write_and_the_mount_holds() {
     if !have_git() {
         return;
@@ -479,7 +475,6 @@ fn a_dotgit_symlink_gets_no_write_and_the_mount_holds() {
 }
 
 #[test]
-#[ignore = "H16a: create writes no exclude line yet"]
 fn an_info_that_leads_out_of_the_repository_gets_no_write_and_the_mount_holds() {
     if !have_git() {
         return;
@@ -498,7 +493,6 @@ fn an_info_that_leads_out_of_the_repository_gets_no_write_and_the_mount_holds() 
 }
 
 #[test]
-#[ignore = "H16a: create writes no exclude line yet"]
 fn an_exclude_that_is_a_link_a_directory_or_read_only_gets_no_write_and_the_mount_holds() {
     if !have_git() {
         return;
@@ -539,7 +533,6 @@ fn an_exclude_that_is_a_link_a_directory_or_read_only_gets_no_write_and_the_moun
 }
 
 #[test]
-#[ignore = "H16a: create writes no exclude line yet"]
 fn a_git_dir_with_no_info_gets_no_write_and_no_info_is_created() {
     // A gitfile that points at a directory outside the repository: with no `info/` inside, the writer must neither
     // append nor create one, which is what keeps a hostile gitfile from making the host write anywhere it likes.
@@ -561,7 +554,6 @@ fn a_git_dir_with_no_info_gets_no_write_and_no_info_is_created() {
 // --- C. create adopts nothing and leaves nothing ---
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn create_over_an_existing_session_folder_is_exists_and_touches_nothing() {
     let mut e = Env::new();
     let dir = e.proj.join(UP);
@@ -583,7 +575,6 @@ fn create_over_an_existing_session_folder_is_exists_and_touches_nothing() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_create_that_fails_part_way_removes_only_what_it_made() {
     let mut e = Env::new();
     // `window-ml-files/` absent, and a session component one component but longer than NAME_MAX, so mkdirat fails
@@ -605,7 +596,6 @@ fn a_create_that_fails_part_way_removes_only_what_it_made() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_create_on_a_read_only_mount_is_erofs_and_makes_nothing() {
     let mut e = Env::new();
     let proj = e.proj();
@@ -617,7 +607,6 @@ fn a_create_on_a_read_only_mount_is_erofs_and_makes_nothing() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_create_with_no_uploads_is_bad_request_and_makes_nothing() {
     let mut e = Env::new();
     let proj = e.proj();
@@ -631,7 +620,6 @@ fn a_create_with_no_uploads_is_bad_request_and_makes_nothing() {
 // --- D. the session folder is never reached through a link ---
 
 #[test]
-#[ignore = "H16a: the uploads shape and `create` are not built yet"]
 fn a_window_ml_files_that_is_a_link_or_a_file_is_refused_and_nothing_is_made_through_it() {
     // A symlink: the target holds a folder of the session's name, so following it would adopt one.
     let mut e = Env::new();
@@ -664,7 +652,6 @@ fn a_window_ml_files_that_is_a_link_or_a_file_is_refused_and_nothing_is_made_thr
 }
 
 #[test]
-#[ignore = "H16a: the uploads shape is not built yet"]
 fn a_remount_does_not_follow_a_link_named_like_the_session_folder() {
     let mut e = Env::new();
     let outside = e.root.join("outside");
@@ -693,7 +680,6 @@ fn a_remount_does_not_follow_a_link_named_like_the_session_folder() {
 // --- E. a remount remakes a missing attached/ or agent/ ---
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_remount_remakes_a_missing_attached_or_agent_empty() {
     let mut e = Env::new();
     let proj = e.proj();
@@ -712,7 +698,6 @@ fn a_remount_remakes_a_missing_attached_or_agent_empty() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_read_only_remount_that_would_remake_attached_is_erofs_and_makes_nothing() {
     let mut e = Env::new();
     // The folder by hand, so it is a remount and not a create: `attached/` missing, `agent/` there.
@@ -731,7 +716,6 @@ fn a_read_only_remount_that_would_remake_attached_is_erofs_and_makes_nothing() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_remount_refuses_a_link_a_file_or_a_dangling_link_where_attached_or_agent_belongs() {
     for sub in ["attached", "agent"] {
         for shape in ["symlink", "dangling", "file"] {
@@ -761,7 +745,6 @@ fn a_remount_refuses_a_link_a_file_or_a_dangling_link_where_attached_or_agent_be
 // --- F. the uploads shape ---
 
 #[test]
-#[ignore = "H16a: the uploads shape is not built yet"]
 fn uploads_is_exactly_window_ml_files_and_one_component_whenever_it_is_given() {
     let bad = [
         "",
@@ -805,7 +788,6 @@ fn uploads_is_exactly_window_ml_files_and_one_component_whenever_it_is_given() {
 // --- G. the folder's absence, a workspace that is not a repo, and the hello ---
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn without_create_a_missing_folder_is_folder_gone() {
     let mut e = Env::new();
     let proj = e.proj();
@@ -827,7 +809,6 @@ fn without_create_a_missing_folder_is_folder_gone() {
 }
 
 #[test]
-#[ignore = "H16a: mount `create` is not built yet"]
 fn a_workspace_that_is_not_a_repository_gets_no_write_and_no_error() {
     // A root inside no repository at all, so `gitconfig::inspect` walks up and finds none. `CARGO_TARGET_TMPDIR` is
     // inside this checkout, which is a repository, so the candidates are the system temp dir (unless it is `/tmp`,
@@ -863,7 +844,6 @@ fn a_workspace_that_is_not_a_repository_gets_no_write_and_no_error() {
 }
 
 #[test]
-#[ignore = "H16a: the hello flag is not built yet"]
 fn the_hello_advertises_session_folders_for_a_native_session() {
     let mut e = Env::new();
     let hello = e.h.ok("hello", json!({}));
