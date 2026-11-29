@@ -269,16 +269,19 @@ fn a_directory_inside_a_mount_of_the_same_session_is_refused_and_allowed_in_anot
 }
 
 #[test]
-fn an_uploads_folder_without_attached_is_refused() {
+fn an_uploads_folder_is_window_ml_files_and_one_name_and_a_remount_needs_it_there() {
     let mut e = Env::new();
     std::fs::create_dir(e.proj.join("window-ml-files")).unwrap();
     let c = e.code("mount", json!({ "session": "s1", "path": e.proj, "mode": "rw", "uploads": "window-ml-files" }));
-    assert_eq!(c, "MountRefused");
+    assert_eq!(c, "BadRequest");
     let c = e.code("mount", json!({ "session": "s1", "path": e.proj, "mode": "rw", "uploads": "absent" }));
-    assert_eq!(c, "MountRefused");
-    std::fs::create_dir(e.proj.join("window-ml-files/attached")).unwrap();
-    let id = e.mount_at("s1", &e.proj.clone(), "rw", Some("window-ml-files"));
+    assert_eq!(c, "BadRequest");
+    let c = e.code("mount", json!({ "session": "s1", "path": e.proj, "mode": "rw", "uploads": "window-ml-files/s1" }));
+    assert_eq!(c, "FolderGone");
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s1/attached")).unwrap();
+    let id = e.mount_at("s1", &e.proj.clone(), "rw", Some("window-ml-files/s1"));
     assert!(id.starts_with('m'));
+    assert!(e.proj.join("window-ml-files/s1/agent").is_dir(), "a remount remakes a missing agent/");
     e.h.close();
 }
 
@@ -599,22 +602,22 @@ fn a_git_directory_and_a_roots_protected_name_are_protected() {
 
 fn uploads_env() -> (Env, String) {
     let mut e = Env::new();
-    std::fs::create_dir_all(e.proj.join("window-ml-files/attached")).unwrap();
-    std::fs::write(e.proj.join("window-ml-files/attached/in.txt"), "given").unwrap();
-    std::fs::write(e.proj.join("window-ml-files/out.txt"), "mine").unwrap();
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s1/attached")).unwrap();
+    std::fs::write(e.proj.join("window-ml-files/s1/attached/in.txt"), "given").unwrap();
+    std::fs::write(e.proj.join("window-ml-files/s1/out.txt"), "mine").unwrap();
     let p = e.proj.clone();
-    let m = e.mount_at("s1", &p, "rw", Some("window-ml-files"));
+    let m = e.mount_at("s1", &p, "rw", Some("window-ml-files/s1"));
     (e, m)
 }
 
 #[test]
 fn a_file_in_attached_is_marked_as_in_the_uploads_and_in_attached() {
     let (mut e, m) = uploads_env();
-    let s = e.stat(&m, "window-ml-files/attached/in.txt");
+    let s = e.stat(&m, "window-ml-files/s1/attached/in.txt");
     assert_eq!((s["inAttached"].clone(), s["inUploads"].clone()), (json!(true), json!(true)));
-    let s = e.stat(&m, "window-ml-files/out.txt");
+    let s = e.stat(&m, "window-ml-files/s1/out.txt");
     assert_eq!((s["inAttached"].clone(), s["inUploads"].clone()), (json!(false), json!(true)));
-    let s = e.stat(&m, "window-ml-files/attached");
+    let s = e.stat(&m, "window-ml-files/s1/attached");
     assert_eq!(s["inAttached"], json!(true), "the folder itself");
     e.h.close();
 }
@@ -622,15 +625,16 @@ fn a_file_in_attached_is_marked_as_in_the_uploads_and_in_attached() {
 #[test]
 fn a_store_into_attached_is_refused_whatever_the_case_of_its_name() {
     let (mut e, m) = uploads_env();
-    let r = e.h.raw("store", json!({ "mount": m, "session": "s1", "path": "window-ml-files/attached/x", "size": 1 }));
+    let r =
+        e.h.raw("store", json!({ "mount": m, "session": "s1", "path": "window-ml-files/s1/attached/x", "size": 1 }));
     assert_eq!(code_of(&r.unwrap_err()), "InAttached");
-    let b = e.basis(&m, "window-ml-files/attached/in.txt");
-    let r = e.put(&m, "window-ml-files/attached/in.txt", &b, b"x").unwrap_err();
+    let b = e.basis(&m, "window-ml-files/s1/attached/in.txt");
+    let r = e.put(&m, "window-ml-files/s1/attached/in.txt", &b, b"x").unwrap_err();
     assert_eq!(code_of(&r), "InAttached");
-    assert_eq!(std::fs::read(e.proj.join("window-ml-files/attached/in.txt")).unwrap(), b"given");
-    if e.proj.join("window-ml-files/Attached").exists() {
+    assert_eq!(std::fs::read(e.proj.join("window-ml-files/s1/attached/in.txt")).unwrap(), b"given");
+    if e.proj.join("window-ml-files/s1/Attached").exists() {
         let c =
-            e.code("store", json!({ "mount": m, "session": "s1", "path": "window-ml-files/Attached/x", "size": 1 }));
+            e.code("store", json!({ "mount": m, "session": "s1", "path": "window-ml-files/s1/Attached/x", "size": 1 }));
         assert_eq!(c, "InAttached", "a case-insensitive filesystem reaches attached/ by another spelling");
     }
     e.h.close();
@@ -639,24 +643,24 @@ fn a_store_into_attached_is_refused_whatever_the_case_of_its_name() {
 #[test]
 fn a_rename_into_or_out_of_attached_is_refused() {
     let (mut e, m) = uploads_env();
-    let b = e.basis(&m, "window-ml-files/attached/in.txt");
-    let out = json!({ "mount": m, "session": "s1", "from": "window-ml-files/attached/in.txt", "to": "window-ml-files/moved.txt", "basis": b });
+    let b = e.basis(&m, "window-ml-files/s1/attached/in.txt");
+    let out = json!({ "mount": m, "session": "s1", "from": "window-ml-files/s1/attached/in.txt", "to": "window-ml-files/s1/moved.txt", "basis": b });
     assert_eq!(e.code("rename", out), "InAttached");
-    let b = e.basis(&m, "window-ml-files/out.txt");
-    let into = json!({ "mount": m, "session": "s1", "from": "window-ml-files/out.txt", "to": "window-ml-files/attached/out.txt", "basis": b });
+    let b = e.basis(&m, "window-ml-files/s1/out.txt");
+    let into = json!({ "mount": m, "session": "s1", "from": "window-ml-files/s1/out.txt", "to": "window-ml-files/s1/attached/out.txt", "basis": b });
     assert_eq!(e.code("rename", into), "InAttached");
-    assert!(e.proj.join("window-ml-files/attached/in.txt").exists());
-    assert!(e.proj.join("window-ml-files/out.txt").exists());
+    assert!(e.proj.join("window-ml-files/s1/attached/in.txt").exists());
+    assert!(e.proj.join("window-ml-files/s1/out.txt").exists());
     e.h.close();
 }
 
 #[test]
 fn a_remove_in_attached_with_the_basis_is_allowed() {
     let (mut e, m) = uploads_env();
-    let b = e.basis(&m, "window-ml-files/attached/in.txt");
-    let args = json!({ "mount": m, "session": "s1", "path": "window-ml-files/attached/in.txt", "basis": b });
+    let b = e.basis(&m, "window-ml-files/s1/attached/in.txt");
+    let args = json!({ "mount": m, "session": "s1", "path": "window-ml-files/s1/attached/in.txt", "basis": b });
     e.h.ok("remove", args);
-    assert!(!e.proj.join("window-ml-files/attached/in.txt").exists());
+    assert!(!e.proj.join("window-ml-files/s1/attached/in.txt").exists());
     e.h.close();
 }
 
@@ -848,7 +852,7 @@ fn hello_says_the_host_maps_files() {
 #[test]
 fn a_files_path_argument_and_the_cwd_are_mapped_to_the_uploads_folder_and_listed() {
     let (mut e, m) = uploads_env();
-    let folder = e.proj.join("window-ml-files");
+    let folder = e.proj.join("window-ml-files/s1");
     let argv = ["/bin/cp", "/files/attached/in.txt", "/files/copy.txt"];
     let a = spawn_args(&e, &m, &argv, json!([{ "arg": 1 }, { "arg": 2, "role": "write" }]), true);
     let f = e.h.ok("spawn", a);
@@ -910,7 +914,7 @@ fn a_files_path_that_would_leave_the_folder_after_mapping_is_refused() {
 #[test]
 fn a_written_path_in_attached_is_refused_by_either_name_and_a_read_one_is_not() {
     let (mut e, m) = uploads_env();
-    let real = e.proj.join("window-ml-files/attached/new.txt").to_string_lossy().into_owned();
+    let real = e.proj.join("window-ml-files/s1/attached/new.txt").to_string_lossy().into_owned();
     for (to, files) in [("/files/attached/new.txt", true), (real.as_str(), false), (real.as_str(), true)] {
         let a = spawn_args(&e, &m, &["/bin/cp", "/x", to], json!([{ "arg": 1 }, { "arg": 2, "role": "write" }]), files);
         assert_eq!(e.code("spawn", a), "InAttached", "{to}");
@@ -942,7 +946,7 @@ fn a_written_path_in_attached_is_refused_by_either_name_and_a_read_one_is_not() 
     assert_eq!(e.code("spawn", a), "InAttached", "mv's source is written: it is removed");
     let a = spawn_args(&e, &m, &["/bin/rm", "/files/attached"], json!([{ "arg": 1, "role": "write" }]), true);
     assert_eq!(e.code("spawn", a), "InAttached", "attached/ itself");
-    if e.proj.join("window-ml-files/Attached").exists() {
+    if e.proj.join("window-ml-files/s1/Attached").exists() {
         let a = spawn_args(
             &e,
             &m,
@@ -983,7 +987,7 @@ fn files_names_only_this_sessions_uploads_mount_and_one_still_held() {
     let mut a = spawn_args(&e, &plain, &["/bin/cat", "/files/out.txt"], json!([{ "arg": 1 }]), true);
     a["files"]["session"] = json!("s2");
     assert_eq!(e.code("spawn", a), "BadRequest", "a mount with no uploads folder has no /files");
-    let folder = e.proj.join("window-ml-files");
+    let folder = e.proj.join("window-ml-files/s1");
     std::fs::rename(&folder, e.proj.join("moved")).unwrap();
     std::fs::create_dir_all(folder.join("attached")).unwrap();
     let a = spawn_args(&e, &m, &["/bin/cat", "/files/out.txt"], json!([{ "arg": 1 }]), true);

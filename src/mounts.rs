@@ -46,8 +46,7 @@ pub const SESSIONS: &str = "window-ml-files";
 /// The folders inside a session's folder: the uploads as they were given, and what the agent writes.
 const SESSION_SUBDIRS: [&str; 2] = ["attached", "agent"];
 /// The mode the host makes those directories with (0755), before the umask.
-const DIR_MODE: Mode =
-    Mode::RWXU.union(Mode::RGRP).union(Mode::XGRP).union(Mode::ROTH).union(Mode::XOTH);
+const DIR_MODE: Mode = Mode::RWXU.union(Mode::RGRP).union(Mode::XGRP).union(Mode::ROTH).union(Mode::XOTH);
 /// The largest `info/exclude` the host reads to look for its line; a larger one gets no line.
 const MAX_EXCLUDE: u64 = 1 << 20;
 
@@ -246,7 +245,9 @@ fn layout_dir(dir: &OwnedFd, name: &str, shown: &str) -> Result<Option<OwnedFd>,
         Err(e) => Err(Fail(
             "MountRefused",
             match put::kind_at(dir, name) {
-                Ok(put::Kind::Symlink) => format!("{shown} is a symlink: a session's folder is never reached through one"),
+                Ok(put::Kind::Symlink) => {
+                    format!("{shown} is a symlink: a session's folder is never reached through one")
+                }
                 Ok(put::Kind::Dir) | Err(_) => format!("{shown} cannot be opened: {e}"),
                 Ok(_) => format!("{shown} is not a directory"),
             },
@@ -1113,6 +1114,72 @@ mod tests {
         let only = [PathBuf::from("/Users/p/git")];
         let l2 = limits(&only, home);
         assert!(mount_refusal(Path::new("/Users/p/docs"), &l2, &[]).is_some(), "outside every root");
+    }
+
+    // --- the session folder ---
+
+    #[test]
+    fn a_create_that_fails_at_any_mkdir_removes_every_directory_it_made_and_nothing_else() {
+        // The four directories a create makes, in order: window-ml-files, the session's folder, attached, agent. A
+        // failure at each leaves the mount's directory as it was, and another session's folder where it was.
+        for other in [false, true] {
+            for k in 0..4usize {
+                let d = tempfile::tempdir().unwrap();
+                let proj = d.path().canonicalize().unwrap();
+                if other {
+                    std::fs::create_dir_all(proj.join("window-ml-files/other/attached")).unwrap();
+                }
+                let roots = [proj.clone()];
+                let l = Limits { reserved: vec![], home: None, forbidden: vec![], roots: &roots };
+                // With window-ml-files already there, the create makes only the last three.
+                let at = if other { k.checked_sub(1) } else { Some(k) };
+                let Some(at) = at else { continue };
+                FAIL_MAKE.with(|f| f.set(Some(at)));
+                let given = proj.to_str().unwrap();
+                let r = Mount::open("m1".into(), "s".into(), given, true, Some("window-ml-files/s1"), true, &l, &[]);
+                FAIL_MAKE.with(|f| f.set(None));
+                assert!(r.is_err(), "the hook failed mkdir {k} (other: {other})");
+                let left: Vec<_> = walkdir(&proj);
+                let want: Vec<String> = if other {
+                    vec!["window-ml-files", "window-ml-files/other", "window-ml-files/other/attached"]
+                } else {
+                    vec![]
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
+                assert_eq!(left, want, "mkdir {k} failed (other: {other})");
+            }
+        }
+    }
+
+    fn walkdir(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                if p.is_dir() {
+                    todo.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_exclude_line_is_the_folders_path_from_the_top_with_every_metacharacter_escaped() {
+        let top = Path::new("/w");
+        assert_eq!(exclude_line(top, Path::new("/w")).as_deref(), Some("/window-ml-files/"));
+        assert_eq!(exclude_line(top, Path::new("/w/a/b")).as_deref(), Some("/a/b/window-ml-files/"));
+        assert_eq!(
+            exclude_line(top, Path::new("/w/a[b]/#c/!d/e f/g*?\\h")).as_deref(),
+            Some("/a\\[b\\]/\\#c/\\!d/e\\ f/g\\*\\?\\\\h/window-ml-files/")
+        );
+        assert_eq!(exclude_line(top, Path::new("/w/a\nb")), None, "a name with a newline gets no line");
+        assert_eq!(exclude_line(top, Path::new("/elsewhere")), None);
     }
 
     // --- the basis ---
