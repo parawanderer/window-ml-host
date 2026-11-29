@@ -415,6 +415,38 @@ fn the_exclude_line_names_the_folder_from_the_worktree_top() {
     e.h.close();
 }
 
+#[test]
+#[ignore = "H16a: the exclude writer is not built yet"]
+fn a_remount_writes_no_exclude_line_even_after_the_line_was_removed() {
+    if !have_git() {
+        return;
+    }
+    let mut e = Env::new();
+    let repo = repo_at(&e.root.join("w"));
+    let exclude = common_dir(&repo).join("info/exclude");
+    let m = e.mount(S, &repo, "rw", Some(UP), true);
+    assert!(std::fs::read_to_string(&exclude).unwrap().contains("/window-ml-files/"), "the create wrote no line");
+    e.unmount(S, &m);
+
+    // The person takes the line out. A remount is not a create: it must not put it back.
+    let text = std::fs::read_to_string(&exclude).unwrap();
+    let stripped: String =
+        text.lines().filter(|l| l.trim_end() != "/window-ml-files/").map(|l| format!("{l}\n")).collect();
+    std::fs::write(&exclude, &stripped).unwrap();
+    let m = e.mount(S, &repo, "rw", Some(UP), false);
+    assert_eq!(std::fs::read_to_string(&exclude).unwrap(), stripped, "a remount re-added the exclude line");
+    assert!(ignored(&repo, "window-ml-files").is_none());
+    e.unmount(S, &m);
+
+    // And the folder gone: a remount without create is `FolderGone` and leaves the exclude file alone.
+    std::fs::remove_dir_all(repo.join("window-ml-files")).unwrap();
+    let before = std::fs::read(&exclude).unwrap();
+    let err = e.mount_err(S, &repo, "rw", Some(UP), false);
+    assert_eq!(code_of(&err), "FolderGone");
+    assert_eq!(std::fs::read(&exclude).unwrap(), before, "a refused remount wrote the exclude file");
+    e.h.close();
+}
+
 // --- B. an untrusted .git gets no write outside the repository ---
 
 #[test]
@@ -722,15 +754,22 @@ fn uploads_is_exactly_window_ml_files_and_one_component_whenever_it_is_given() {
     ];
     for create in [true, false] {
         let mut e = Env::new();
-        std::fs::create_dir_all(e.proj.join(UP).join("attached")).unwrap();
-        std::fs::create_dir_all(e.proj.join(UP).join("agent")).unwrap();
+        // A remount needs the folder to exist, so that only the shape can be what decides; a create must not find
+        // one, or it is the Exists case and the positive control below cannot be a real create.
+        if !create {
+            std::fs::create_dir_all(e.proj.join(UP).join("attached")).unwrap();
+            std::fs::create_dir_all(e.proj.join(UP).join("agent")).unwrap();
+        }
         let proj = e.proj();
+        let before = tree(&e.proj);
         for u in bad {
             let err = e.mount_err(S, &proj, "rw", Some(u), create);
             assert_eq!(code_of(&err), "BadRequest", "uploads {u:?} with create {create}");
         }
-        // The positive control: the one shape that is accepted, with the folder prepared, on both calls.
+        tree_equal(&before, &e.proj, "a BadRequest uploads made something");
+        // The positive control: the one shape that is accepted, and with create it makes the folder itself.
         let m = e.mount(S, &proj, "rw", Some(UP), create);
+        assert_folder_created(&e.proj, UP);
         e.unmount(S, &m);
         e.h.close();
     }

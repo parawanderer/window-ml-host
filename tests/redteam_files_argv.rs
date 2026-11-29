@@ -223,19 +223,22 @@ fn spawn_args(e: &Env, m: &str, argv: &[&str], path_args: Value, files: bool) ->
     a
 }
 
+/// The uploads rel a session's own folder has (H16a): `window-ml-files/<one component>`.
+const UP: &str = "window-ml-files/s1";
+
 /// A mounted project whose uploads folder holds `attached/in.txt` and `out.txt`.
 fn uploads_env() -> (Env, String) {
     let mut e = Env::new();
-    std::fs::create_dir_all(e.proj.join("window-ml-files/attached")).unwrap();
-    std::fs::write(e.proj.join("window-ml-files/attached/in.txt"), "given").unwrap();
-    std::fs::write(e.proj.join("window-ml-files/out.txt"), "mine").unwrap();
+    std::fs::create_dir_all(e.proj.join(UP).join("attached")).unwrap();
+    std::fs::write(e.proj.join(UP).join("attached/in.txt"), "given").unwrap();
+    std::fs::write(e.proj.join(UP).join("out.txt"), "mine").unwrap();
     let p = e.proj.clone();
-    let m = e.mount_at(&p, Some("window-ml-files"));
+    let m = e.mount_at(&p, Some(UP));
     (e, m)
 }
 
 fn folder(e: &Env) -> String {
-    e.proj.join("window-ml-files").to_string_lossy().into_owned()
+    e.proj.join(UP).to_string_lossy().into_owned()
 }
 
 // --- A. an escaping or ambiguous token is refused as written, and the call with it ---
@@ -288,7 +291,7 @@ fn redteam_an_escaping_or_ambiguous_files_token_is_refused_as_written_and_nothin
 #[test]
 fn redteam_a_write_through_a_symlink_into_attached_is_refused_and_a_read_of_the_same_name_is_not() {
     let (mut e, m) = uploads_env();
-    let files = e.proj.join("window-ml-files");
+    let files = e.proj.join(UP);
     symlink("attached", files.join("link")).unwrap();
     std::fs::create_dir(files.join("sub")).unwrap();
     symlink("../attached", files.join("sub/up")).unwrap();
@@ -323,7 +326,7 @@ fn redteam_a_write_through_a_symlink_into_attached_is_refused_and_a_read_of_the_
 #[test]
 fn redteam_a_symlink_in_attached_is_a_write_on_the_link_itself_and_a_write_through_it_lands_outside() {
     let (mut e, m) = uploads_env();
-    let files = e.proj.join("window-ml-files");
+    let files = e.proj.join(UP);
     std::fs::create_dir(e.proj.join("outside")).unwrap();
     symlink(e.proj.join("outside"), files.join("attached/esc")).unwrap();
     let outside = e.proj.join("outside").to_string_lossy().into_owned();
@@ -358,7 +361,7 @@ fn redteam_a_symlink_in_attached_is_a_write_on_the_link_itself_and_a_write_throu
 #[test]
 fn redteam_a_recursive_write_is_refused_only_where_attached_lies_beneath_the_path() {
     let (mut e, m) = uploads_env();
-    std::fs::create_dir_all(e.proj.join("window-ml-files/sub")).unwrap();
+    std::fs::create_dir_all(e.proj.join(UP).join("sub")).unwrap();
     // cp -R with attached/ as the source's child into /files/: the write merges into attached/ without naming it.
     let a = spawn_args(
         &e,
@@ -451,16 +454,16 @@ fn redteam_the_retry_the_refusal_teaches_passes_and_the_rule_is_attached_not_the
 fn redteam_files_names_a_mount_and_the_folder_is_that_mounts_uploads_rel_whatever_else_the_call_says() {
     let mut e = Env::new();
     for dir in ["one", "two"] {
-        std::fs::create_dir_all(e.proj.join(dir).join(format!("files-{dir}/attached"))).unwrap();
+        std::fs::create_dir_all(e.proj.join(dir).join(format!("window-ml-files/{dir}/attached"))).unwrap();
     }
     let (p1, p2) = (e.proj.join("one"), e.proj.join("two"));
-    let m1 = e.mount_at(&p1, Some("files-one"));
-    let m2 = e.mount_at(&p2, Some("files-two"));
-    let one = e.proj.join("one/files-one").to_string_lossy().into_owned();
-    let two = e.proj.join("two/files-two").to_string_lossy().into_owned();
+    let m1 = e.mount_at(&p1, Some("window-ml-files/one"));
+    let m2 = e.mount_at(&p2, Some("window-ml-files/two"));
+    let one = e.proj.join("one/window-ml-files/one").to_string_lossy().into_owned();
+    let two = e.proj.join("two/window-ml-files/two").to_string_lossy().into_owned();
     // Extra keys naming another folder (or an absolute one) move nothing: the folder is the mount's own.
     let mut a = spawn_args(&e, &m1, &["/bin/cat", "/files/x.txt"], json!([{ "arg": 1 }]), true);
-    a["files"] = json!({ "mount": m1, "session": "s1", "uploads": "files-two", "dir": "/etc", "to": two });
+    a["files"] = json!({ "mount": m1, "session": "s1", "uploads": "window-ml-files/two", "dir": "/etc", "to": two });
     let f = e.h.ok("spawn", a);
     assert_eq!(
         f["argv"][1],
@@ -472,7 +475,7 @@ fn redteam_files_names_a_mount_and_the_folder_is_that_mounts_uploads_rel_whateve
     a["files"] = json!({ "mount": m2, "session": "s1" });
     let f = e.h.ok("spawn", a);
     assert_eq!(f["argv"][1], json!(format!("{two}/x.txt")));
-    // The uploads folder's own name is not a shortcut: a mount with no attached/ found has no uploads folder at all.
+    // The uploads folder's own name is not a shortcut: a mount with no uploads folder at all has none to map.
     let plain = e.proj.join("plain");
     std::fs::create_dir(&plain).unwrap();
     let mp = e.mount_at(&plain, None);
@@ -509,7 +512,7 @@ fn redteam_an_argument_the_worker_did_not_mark_as_a_path_and_an_env_value_are_ne
 #[test]
 fn redteam_a_write_into_attached_by_the_systems_other_name_for_the_folder_is_refused_and_beside_it_is_not() {
     let (mut e, m) = uploads_env();
-    let files = e.proj.join("window-ml-files");
+    let files = e.proj.join(UP);
     // macOS's Data volume is a firmlink, not a symlink: `realpath` keeps the `/System/Volumes/Data` spelling, and the
     // directory is the same one by device and inode. Where there is no such name, the row says so and stops.
     let Some(alias) = macos_firmlink(&files) else {
