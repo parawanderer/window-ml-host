@@ -154,8 +154,9 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   target is masked and the link is not), so a listed path is held but is not always itself a mask. A hidden file's read
   fails, with EPERM on macOS and EACCES on Linux, and this list says which file and why. A path named in `pathArgs` is
   readable by every process of the call, not only the program given it: the approval is the control. A named symlink is
-  named by both its paths, the link and what it resolves to (`paths[].link` and `.path`). `[]` for an
-  unsandboxed call (docs/SANDBOX.md).
+  named by both its paths, the link's own path and what it resolves to (`paths[].link` and `.path`; `link` is present
+  only when the argument's last component is a symlink, "A path is resolved" below). `[]` for an unsandboxed call
+  (docs/SANDBOX.md).
 - **`tilde`** lists each argument that began with `~`, in argv order and then `cwd`: `{ "index": 1, "from": "~/notes.txt",
   "to": "/Users/me/notes.txt" }`. `index` is `number | "cwd" | "path"`: the argv position, the string `"cwd"` for the `cwd` argument, or, in `put`'s facts, `"path"` for its `path`.
   The host rewrites argv and `cwd` before it resolves anything, so `argv`, `paths[].given`, the facts' paths and the
