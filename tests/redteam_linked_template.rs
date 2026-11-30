@@ -1,0 +1,522 @@
+//! redteam_linked_template.rs — a root-top held name that reaches a dotenv template, from the HOST's side (window-ml
+//! POLICIES.md:867, row :1006). A `show` of the template must not release it while the held name still reaches the same
+//! file: the two names are ONE group, released only when every held member is decided `show`, and a show that is not
+//! applied is REPORTED (`unappliedShows`), never silently dropped and never a refusal of a list the worker accepted.
+//!
+//! WHAT FAILS AT 4e900a9d (the head of `fix/linked-template-show` before its code): `resolve_hides` (src/sandbox.rs:707)
+//! decides each path of `root_top_secrets` (:630) alone. In the shape `ln -s .env.example .env` at a root's top, a
+//! `show .env.example` releases the template — on Linux the link's target is not masked, on macOS its literal hold is
+//! lifted — and nothing reports it (row 1; row 2 is the hardlink shape). Row 3 is the measure of the second defect
+//! files-host read and did not measure: `show .env` releases the whole group and reds if the repair holds the target
+//! back. Every row names the outcome a person was promised: the template unreadable through EVERY name that reaches
+//! it, the field naming the path still holding it, and the call itself unaffected.
+//!
+//! The rule being built (files-host, mail 20261129-2200Z):
+//!   - the root-top holds that reach one file form a GROUP: a held-name symlink, its target, and hardlinks sharing the
+//!     inode;
+//!   - a member is HELD if it has a held name (a dotenv name or a credential file) or its winning entry is a person's
+//!     `hide`; the group is released only when every held member is decided `show`, and derived members (the target
+//!     template, a plain-name hardlink) are released with them;
+//!   - a show that cannot release the group is NOT APPLIED: the call runs, and `unappliedShows: [{ id, link, heldBy? }]`
+//!     reports it — `link` the path still holding the file, `heldBy` the hide's id, absent for a default hold — in
+//!     `spawn`'s facts, in `start`'s answer, and in `pipe`'s answer for each member.
+//!
+//! WHAT THIS FILE CANNOT ROW, named so the next reader does not go looking: a pair made between `spawn` and `start` is
+//! re-resolved only on Linux (session.rs:1216, bubblewrap masks what exists); on macOS the rules match by pattern, so
+//! that row is Linux's alone. `pipe`'s per-member nesting is not fixed by the rule, so the row counts entries instead
+//! of pinning a shape (one entry per member that has one; a whole-pipe list would count once and red).
+
+use std::io::{Read, Write};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use base64::Engine;
+use serde_json::{Value, json};
+
+struct Host {
+    state: tempfile::TempDir,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    seq: u64,
+    events: Vec<Value>,
+}
+
+impl Host {
+    fn start() -> Host {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("owners");
+        let mut c = Command::new(env!("CARGO_BIN_EXE_wmlhost"));
+        c.env("WMLHOST_STATE_DIR", &dir);
+        c.arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = c.spawn().expect("wmlhost starts");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        Host { state, child, stdin, stdout, seq: 0, events: vec![] }
+    }
+
+    fn send(&mut self, v: &Value) {
+        let b = serde_json::to_vec(v).unwrap();
+        let w = self.stdin.as_mut().unwrap();
+        w.write_all(&(b.len() as u32).to_ne_bytes()).unwrap();
+        w.write_all(&b).unwrap();
+        w.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut len = [0u8; 4];
+        self.stdout.read_exact(&mut len).expect("a frame from the host");
+        let n = u32::from_ne_bytes(len) as usize;
+        let mut b = vec![0u8; n];
+        self.stdout.read_exact(&mut b).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    /// One call; `done` events that arrive meanwhile are kept for `done`.
+    fn call(&mut self, name: &str, args: Value) -> Result<Value, (String, String)> {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(&json!({ "seq": seq, "call": name, "args": args }));
+        loop {
+            let m = self.recv();
+            if m.get("event").is_some() {
+                self.events.push(m);
+                continue;
+            }
+            assert_eq!(m["seq"], json!(seq), "answers carry their seq");
+            if let Some(e) = m.get("error") {
+                return Err((e["code"].as_str().unwrap().into(), e["message"].as_str().unwrap_or("").into()));
+            }
+            return Ok(m["value"].clone());
+        }
+    }
+
+    fn ok(&mut self, name: &str, args: Value) -> Value {
+        self.call(name, args).unwrap_or_else(|e| panic!("{name} failed: {e:?}"))
+    }
+
+    fn done(&mut self, id: &str) -> Value {
+        loop {
+            if let Some(i) = self.events.iter().position(|e| e["id"] == json!(id)) {
+                return self.events.remove(i);
+            }
+            let m = self.recv();
+            assert!(m.get("event").is_some(), "unexpected answer while waiting for done: {m}");
+            self.events.push(m);
+        }
+    }
+
+    fn read_all(&mut self, stream: &Value) -> Vec<u8> {
+        let ptr = stream["ptr"].as_str().expect("a pointer").to_string();
+        let (mut out, mut off) = (Vec::new(), 0u64);
+        loop {
+            let r = self.ok("read", json!({ "ptr": ptr, "offset": off }));
+            let b = base64::engine::general_purpose::STANDARD.decode(r["data"]["$bytes"].as_str().unwrap()).unwrap();
+            off += b.len() as u64;
+            out.extend(b);
+            if r["eof"] == json!(true) {
+                return out;
+            }
+        }
+    }
+
+    /// spawn + start + done, keeping the start answer (where a late pair is reported).
+    fn run_facts(&mut self, args: Value) -> (Value, Value, Value) {
+        let facts = self.ok("spawn", args);
+        let id = facts["id"].as_str().unwrap().to_string();
+        let start = self.ok("start", json!({ "id": id }));
+        let d = self.done(&id);
+        (facts, start, d)
+    }
+
+    fn sandbox_available(&mut self) -> bool {
+        let h = self.ok("hello", json!({}));
+        let avail = h["sandbox"]["available"] == json!(true);
+        if cfg!(target_os = "macos") {
+            assert!(avail, "Seatbelt must be available on macOS: {h}");
+        } else if !avail {
+            eprintln!("sandbox unavailable here, enforcement checks skipped: {}", h["sandbox"]);
+        }
+        avail
+    }
+
+    fn close(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        drop(self.state);
+    }
+
+    /// Runs `cat` on each name from `r` in one shell, stderr dropped: the stdout is what was readable.
+    fn cat_all(&mut self, r: &Path, hide: Value, names: &[&str]) -> (Value, String) {
+        let script = names.iter().map(|n| format!("cat '{n}' 2>/dev/null")).collect::<Vec<_>>().join("; ");
+        let (f, _s, d) = self.run_facts(json!({ "argv": ["sh", "-c", script], "cwd": r, "hideList": hide }));
+        (f, text(&self.read_all(&d["stdout"])))
+    }
+}
+
+fn root() -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path().canonicalize().unwrap();
+    (d, r)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn entry(id: &str, effect: &str, pattern: impl AsRef<Path>) -> Value {
+    json!({ "id": id, "effect": effect, "pattern": pattern.as_ref().to_string_lossy() })
+}
+
+/// A started host with the sandbox, configured on `roots`; `None` (closed) where there is no sandbox.
+fn configured(roots: &[&PathBuf]) -> Option<Host> {
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        h.close();
+        return None;
+    }
+    h.ok("configure", json!({ "roots": roots }));
+    Some(h)
+}
+
+/// The show entries a facts object or a `start` answer reports as not applied; absent reads as none.
+fn unapplied(v: &Value) -> Vec<Value> {
+    match v.get("unappliedShows") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(a)) => a.clone(),
+        Some(other) => panic!("unappliedShows is not an array: {other}"),
+    }
+}
+
+/// Every entry reported under an `unappliedShows` key anywhere in `v`, whatever a `pipe` nests it as: one per member
+/// that has one, which is what the count asserts (a whole-pipe list would count once).
+fn reported(v: &Value) -> Vec<Value> {
+    fn entries(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(m) if m.contains_key("link") => out.push(v.clone()),
+            Value::Object(m) => m.values().for_each(|x| entries(x, out)),
+            Value::Array(a) => a.iter().for_each(|x| entries(x, out)),
+            _ => {}
+        }
+    }
+    fn walk(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    if k == "unappliedShows" {
+                        entries(x, out);
+                    } else {
+                        walk(x, out);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out);
+    out
+}
+
+/// A root with `.env.example` (TEMPLATE-VALUE) and `.env` a symlink to it: the pair every row starts from.
+fn linked_template() -> (tempfile::TempDir, PathBuf) {
+    let (d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    symlink(".env.example", r.join(".env")).unwrap();
+    (d, r)
+}
+
+// --- 1. the symlink shape: a show of the template is not applied, and says which link holds it ---
+
+#[test]
+fn a_show_of_a_linked_template_is_not_applied_and_names_the_link_that_holds_it() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env.example", ".env"]);
+    assert!(!out.contains("TEMPLATE-VALUE"), "the show released a template a held name still reaches: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "the show that was not applied is not reported in the facts: {f}");
+    assert_eq!(u[0]["id"], json!("s1"), "{f}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "the path still holding the file is not the held-name link: {f}");
+    assert!(u[0].get("heldBy").is_none(), "a default hold must not name a rule as its cause: {f}");
+    let held = f["hiddenSecrets"].as_array().unwrap();
+    assert!(held.contains(&json!(r.join(".env.example"))), "the template the call cannot read is not listed: {f}");
+    assert!(held.contains(&json!(r.join(".env"))), "the link the call cannot read is not listed: {f}");
+    h.close();
+}
+
+// --- 2. the hardlink shape ---
+
+#[test]
+fn a_show_of_a_hardlinked_template_is_not_applied() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    std::fs::hard_link(r.join(".env.example"), r.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env.example", ".env"]);
+    assert!(!out.contains("TEMPLATE-VALUE"), "the show released a template a held name shares an inode with: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "the show that was not applied is not reported in the facts: {f}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{f}");
+    assert!(u[0].get("heldBy").is_none(), "{f}");
+    h.close();
+}
+
+// --- 3. the held name releases the group (the second defect files-host read) ---
+
+#[test]
+fn a_show_of_the_held_name_releases_the_whole_group() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env", ".env.example"]);
+    assert_eq!(out.matches("TEMPLATE-VALUE").count(), 2, "a show of the held name did not release both names: {out}");
+    assert_eq!(unapplied(&f).len(), 0, "a releasing show is reported as unapplied: {f}");
+    assert_eq!(f["hiddenSecrets"], json!([]), "a released group is still listed as held: {f}");
+    h.close();
+}
+
+// --- 4. a person's hide on a member keeps the show unapplied, and names the rule ---
+
+#[test]
+fn a_persons_hide_on_a_member_keeps_the_show_unapplied_and_names_it() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("h1", "hide", r.join(".env.example")), entry("s1", "show", r.join(".env"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env", ".env.example"]);
+    assert!(!out.contains("TEMPLATE-VALUE"), "the show released a file the person hid: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "the show that was not applied is not reported in the facts: {f}");
+    assert_eq!(u[0]["id"], json!("s1"), "{f}");
+    assert_eq!(
+        u[0]["link"],
+        json!(r.join(".env.example")),
+        "the path still holding the file is not the hidden member: {f}"
+    );
+    assert_eq!(u[0]["heldBy"], json!("h1"), "the rule that kept the group held is not named: {f}");
+    h.close();
+}
+
+// --- 5. the call runs: an unapplied show is news, never a refusal ---
+
+#[test]
+fn an_unapplied_show_leaves_the_call_alone() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    assert_eq!(h.ok("hello", json!({}))["hideList"], json!(true), "the host stopped taking hideList");
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (base, _b, bd) = h.run_facts(json!({ "argv": ["sh", "-c", "echo UNRELATED"], "cwd": r }));
+    assert!(
+        base["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env"))),
+        "positive control: the pair is a default hold with no rule at all: {base}"
+    );
+    assert_eq!(bd["code"], json!(0), "{bd}");
+    let baseline = text(&h.read_all(&bd["stdout"]));
+    let (f, _s, d) = h.run_facts(json!({ "argv": ["sh", "-c", "echo UNRELATED"], "cwd": r, "hideList": list }));
+    assert_eq!(d["code"], json!(0), "a list with an unapplied show failed the call: {d}");
+    assert_eq!(text(&h.read_all(&d["stdout"])), baseline, "the same command printed differently under the rule");
+    assert_eq!(unapplied(&f).len(), 1, "the call ran, but the facts do not say the show was not applied: {f}");
+    h.close();
+}
+
+// --- 6. a pair made between spawn and start: the start answer carries it (Linux re-walks) ---
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pair_made_between_spawn_and_start_is_reported_in_the_start_answer() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let f = h.ok("spawn", json!({ "argv": ["cat", ".env.example"], "cwd": r, "hideList": list }));
+    assert_eq!(unapplied(&f).len(), 0, "positive control: nothing is linked when the call was spawned: {f}");
+    symlink(".env.example", r.join(".env")).unwrap();
+    let id = f["id"].as_str().unwrap().to_string();
+    let s = h.ok("start", json!({ "id": id }));
+    let u = unapplied(&s);
+    assert_eq!(u.len(), 1, "start's answer does not report the show it did not apply: {s}");
+    assert_eq!(u[0]["id"], json!("s1"), "{s}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{s}");
+    let d = h.done(&id);
+    assert!(!text(&h.read_all(&d["stdout"])).contains("TEMPLATE-VALUE"), "the pair made before start was read: {d}");
+    h.close();
+}
+
+// --- 7. the field's shape: paths and ids only, and empty when nothing is unapplied ---
+
+#[test]
+fn the_field_holds_paths_and_ids_only_and_is_empty_when_nothing_is_unapplied() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (clean, _s, _d) = h.run_facts(json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(unapplied(&clean).len(), 0, "a call with no rule reports an unapplied show: {clean}");
+    if let Some(v) = clean.get("unappliedShows") {
+        assert!(v.is_null() || v.as_array().is_some_and(Vec::is_empty), "an unused field is not empty: {clean}");
+    }
+    let (f, _s, _d) =
+        h.run_facts(json!({ "argv": ["true"], "cwd": r, "hideList": [entry("s1", "show", r.join(".env.example"))] }));
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "{f}");
+    let e = u[0].as_object().expect("an entry is an object");
+    for k in e.keys() {
+        assert!(
+            ["id", "link", "heldBy"].contains(&k.as_str()),
+            "the report carries a field beyond the rule: {k} in {f}"
+        );
+    }
+    assert!(e["link"].is_string(), "a link is not a path: {f}");
+    assert!(
+        !serde_json::to_string(&f["unappliedShows"]).unwrap().contains("TEMPLATE-VALUE"),
+        "the report carries content: {f}"
+    );
+    h.close();
+}
+
+// --- the shapes a group must survive ---
+
+#[test]
+fn a_chain_through_a_plain_link_is_still_one_group() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    symlink(".env.example", r.join("a")).unwrap();
+    symlink("a", r.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env.example", ".env", "a"]);
+    assert!(!out.contains("TEMPLATE-VALUE"), "a name in the chain read the template: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "{f}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "the held-name link is not the path named: {f}");
+    h.close();
+}
+
+#[test]
+fn a_target_outside_the_root_does_not_let_a_show_release_the_link() {
+    let (_d, r) = root();
+    let (_o, o) = root();
+    std::fs::write(o.join("secret.txt"), "OUTSIDE-SECRET\n").unwrap();
+    symlink(o.join("secret.txt"), r.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", o.join("secret.txt"))]);
+    let (f, out) = h.cat_all(&r, list.clone(), &[".env"]);
+    assert!(!out.contains("OUTSIDE-SECRET"), "a held-name link released a target outside the root: {out}");
+    let direct = h.ok("spawn", json!({ "argv": ["cat", o.join("secret.txt")], "cwd": r, "hideList": list }));
+    let id = direct["id"].as_str().unwrap().to_string();
+    h.ok("start", json!({ "id": id }));
+    let d = h.done(&id);
+    assert!(
+        !text(&h.read_all(&d["stdout"])).contains("OUTSIDE-SECRET"),
+        "the target was readable by its own path: {d}"
+    );
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "{f}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{f}");
+    h.close();
+}
+
+#[test]
+fn a_dangling_link_is_no_group_and_holds_nothing_back() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    symlink("missing.txt", r.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f, out) = h.cat_all(&r, list, &[".env.example"]);
+    assert_eq!(out, "TEMPLATE-VALUE\n", "a dangling link held back a show of another file: {out}");
+    assert_eq!(unapplied(&f).len(), 0, "a dangling link was treated as a member of a group: {f}");
+    h.close();
+}
+
+#[test]
+fn a_link_to_a_credential_file_holds_it_with_the_group() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".netrc"), "MACHINE-SECRET\n").unwrap();
+    symlink(".netrc", r.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".netrc"))]);
+    let (f, out) = h.cat_all(&r, list, &[".netrc", ".env"]);
+    assert!(!out.contains("MACHINE-SECRET"), "a credential file was released while a held name reaches it: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "{f}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{f}");
+    assert!(u[0].get("heldBy").is_none(), "{f}");
+    h.close();
+}
+
+#[test]
+fn a_plain_name_hardlink_is_released_only_with_the_group() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env"), "SHARED-SECRET\n").unwrap();
+    std::fs::hard_link(r.join(".env"), r.join("notes.txt")).unwrap();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (one, out) = h.cat_all(&r, json!([entry("s1", "show", r.join("notes.txt"))]), &["notes.txt", ".env"]);
+    assert!(!out.contains("SHARED-SECRET"), "a show of the derived member released the held name's content: {out}");
+    let u = unapplied(&one);
+    assert_eq!(u.len(), 1, "{one}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{one}");
+    let (two, out) = h.cat_all(&r, json!([entry("s1", "show", r.join(".env"))]), &["notes.txt", ".env"]);
+    assert_eq!(out.matches("SHARED-SECRET").count(), 2, "a show of the held name released the whole group: {out}");
+    assert_eq!(unapplied(&two).len(), 0, "{two}");
+    h.close();
+}
+
+#[test]
+fn two_roots_a_link_in_one_to_a_template_in_the_other() {
+    let (_d1, r1) = root();
+    let (_d2, r2) = root();
+    std::fs::write(r2.join(".env.example"), "TEMPLATE-VALUE\n").unwrap();
+    symlink(r2.join(".env.example"), r1.join(".env")).unwrap();
+    let Some(mut h) = configured(&[&r1, &r2]) else { return };
+    let list = json!([entry("s1", "show", r2.join(".env.example"))]);
+    let (f, out) = h.cat_all(&r1, list, &[".env"]);
+    assert!(!out.contains("TEMPLATE-VALUE"), "a two-root group released the template: {out}");
+    let u = unapplied(&f);
+    assert_eq!(u.len(), 1, "{f}");
+    assert_eq!(u[0]["link"], json!(r1.join(".env")), "the link is not the path named, across two roots: {f}");
+    h.close();
+}
+
+// --- a pipe: each member's answer, and its own resolution ---
+
+#[test]
+fn a_pipe_reports_each_members_unapplied_show() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let spawn = |h: &mut Host, argv: Value, path_args: Value| {
+        let mut args = json!({ "argv": argv, "cwd": r, "hideList": list });
+        if !path_args.is_null() {
+            args["pathArgs"] = path_args;
+        }
+        h.ok("spawn", args)["id"].as_str().unwrap().to_string()
+    };
+    // Both members meet the group: one entry each.
+    let a = spawn(&mut h, json!(["cat", ".env.example"]), Value::Null);
+    let b = spawn(&mut h, json!(["cat", ".env.example"]), Value::Null);
+    let both = h.ok("pipe", json!({ "ids": [a.clone(), b.clone()] }));
+    assert_eq!(reported(&both).len(), 2, "a pipe of two members that meet the group reports one answer: {both}");
+    let bdone = h.done(&b);
+    assert!(!text(&h.read_all(&bdone["stdout"])).contains("TEMPLATE-VALUE"), "{bdone}");
+    h.done(&a);
+    // The member that NAMES the held name resolves them apart: only the other is unapplied.
+    let named = spawn(&mut h, json!(["cat", ".env"]), json!([{ "arg": 1 }]));
+    let plain = spawn(&mut h, json!(["cat", ".env.example"]), Value::Null);
+    let apart = h.ok("pipe", json!({ "ids": [plain.clone(), named.clone()] }));
+    let u = reported(&apart);
+    assert_eq!(u.len(), 1, "the member that named the held name was reported as unapplied: {apart}");
+    assert_eq!(u[0]["link"], json!(r.join(".env")), "{apart}");
+    let ndone = h.done(&named);
+    assert!(
+        text(&h.read_all(&ndone["stdout"])).contains("TEMPLATE-VALUE"),
+        "the naming member could not read: {ndone}"
+    );
+    h.done(&plain);
+    h.close();
+}
