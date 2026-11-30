@@ -745,10 +745,13 @@ impl Session {
                 }
             }
         }
+        // A named link is named by both its paths: macOS denies a held name like `.env` on the link's own path too, so
+        // a call that names `.env -> .env.example` and is approved would otherwise be refused the read.
         let named_secrets: Vec<PathBuf> = paths
             .iter()
             .filter(|p| p["secret"] == true || p.get("hiddenBy").is_some())
-            .filter_map(|p| p["path"].as_str().map(PathBuf::from))
+            .flat_map(|p| ["path", "link"].map(|k| p[k].as_str().map(PathBuf::from)))
+            .flatten()
             .collect();
         let hides = if sandboxed && !hide_list.is_empty() {
             let strict = self.host.sandbox.kind == Some(sandbox::Kind::Bwrap);
@@ -805,6 +808,9 @@ impl Session {
             // The secret-looking files at the top of each root the sandbox will hold unreadable: so a loader's EPERM
             // can be explained (name the file, which asks, or run host-plain). Empty for an unsandboxed call.
             "hiddenSecrets": hidden_secrets,
+            // The shows that could not release a file a held name still reaches (PROTOCOL.md, "The hide list"): the
+            // file stays held, and the call runs.
+            "unappliedShows": hides.unapplied_json(),
             "memoryBound": memory_bound,
             "onOwnerLoss": owner_loss.json(),
             "owner": owner,
@@ -1012,10 +1018,10 @@ impl Session {
         // The work tree before the program runs (H13), then the protected names: `done` reports what changed since.
         let snap = self.snapshot(&p).await;
         let protected = tripwire::snapshot(&p.config.roots);
-        let (running, _) = self.launch(id, &p, Stdio::null(), false)?;
+        let (running, _, unapplied) = self.launch(id, &p, Stdio::null(), false)?;
         let pid = running.pid;
         let (cancel, meter, lives) = self.register(id, pid, &p, &protected, false);
-        self.send(json!({ "seq": seq, "value": { "id": id, "pid": pid } }));
+        self.send(json!({ "seq": seq, "value": { "id": id, "pid": pid, "unappliedShows": unapplied } }));
         self.supervise(id.to_string(), running, (cancel, meter, lives), &p, protected, snap);
         Ok(())
     }
@@ -1052,12 +1058,14 @@ impl Session {
         let snap = self.snapshot(&stages[0]).await;
         let protected = tripwire::snapshot(&stages[0].config.roots);
         let mut started: Vec<runner::Running> = Vec::new();
+        let mut unapplied: Vec<Value> = Vec::new();
         let mut failure = None;
         let mut stdin = Stdio::null();
         for (i, (id, p)) in ids.iter().zip(&stages).enumerate() {
             match self.launch(id, p, stdin, i + 1 < stages.len()) {
-                Ok((r, next)) => {
+                Ok((r, next, u)) => {
                     started.push(r);
+                    unapplied.push(u);
                     stdin = next.unwrap_or_else(Stdio::null);
                 }
                 Err(f) => {
@@ -1083,7 +1091,8 @@ impl Session {
             .enumerate()
             .map(|(i, ((id, pid), p))| self.register(id, *pid, p, &protected, i < last))
             .collect();
-        self.send(json!({ "seq": seq, "value": { "ids": ids, "pids": pids } }));
+        // `unappliedShows` is one list per stage, beside `ids` and `pids`: each stage resolved the list on its own.
+        self.send(json!({ "seq": seq, "value": { "ids": ids, "pids": pids, "unappliedShows": unapplied } }));
         for (((id, r), handle), p) in ids.into_iter().zip(started).zip(handles).zip(&stages) {
             self.supervise(id, r, handle, p, protected.clone(), snap.clone());
         }
@@ -1092,14 +1101,15 @@ impl Session {
 
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
     /// as its standard input. With `pipe_out` its stdout is handed back as the next stage's stdin instead of being
-    /// held. On failure nothing of it is left behind.
+    /// held, and with it the shows the sandbox it started under did not apply (`unappliedShows`). On failure nothing
+    /// of it is left behind.
     fn launch(
         &self,
         id: &str,
         p: &Pending,
         stdin: Stdio,
         pipe_out: bool,
-    ) -> Result<(runner::Running, Option<Stdio>), Fail> {
+    ) -> Result<(runner::Running, Option<Stdio>, Value), Fail> {
         // A pinned file that changed since its facts were read is a different program than the one judged.
         if let Some((path, _)) = p.pins.iter().find(|(path, h)| facts::file_sha256(path) != *h) {
             return fail("PinChanged", format!("{} changed after its facts were read", path.display()));
@@ -1166,6 +1176,7 @@ impl Session {
             envmap.extend(credential::NO_PROXY_ENV.iter().map(|k| (k.to_string(), String::new())));
             call_proxy = Some(px);
         }
+        let mut unapplied = p.hides.unapplied_json();
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
             let exec = if env.program_only {
@@ -1223,6 +1234,7 @@ impl Session {
             } else {
                 p.hides.clone()
             };
+            unapplied = hides.unapplied_json();
             let Some((prog, args)) =
                 sandbox::wrap_with(&self.host.sandbox, &plan, &hides, &p.program, &p.argv[1..], &p.cwd)
             else {
@@ -1255,7 +1267,7 @@ impl Session {
         } else {
             None
         };
-        Ok((running, next))
+        Ok((running, next, unapplied))
     }
 
     /// Records a started call in the owner table (and its ledger), starts the warden with the first one, and returns the

@@ -621,59 +621,88 @@ fn is_dotenv_name(name: &str) -> bool {
 }
 
 /// The files at the TOP of each root that the sandbox holds unreadable (`.env`, `.env.*` but the templates, `.netrc`,
-/// `.git-credentials`, `.pgpass`, and a hardlink at a root's top to one of them, which is the same inode under another name), minus the ones the call
-/// names: what a call's facts report as `hiddenSecrets`, and what Linux masks. macOS denies the same names at any
-/// depth, and these paths besides; Linux masks only these, since Landlock cannot deny one file inside a granted tree
-/// (docs/SANDBOX.md). A symlink at a root's top with a held name is listed, and the regular file it resolves to is held
-/// with it (Linux masks the target, since a bind lands there; a dangling link, or one to anything but a regular file,
-/// is neither). A hardlink deeper than a root's top is not seen (the gap).
+/// `.git-credentials`, `.pgpass`, and a hardlink at a root's top to one of them, which is the same inode under another
+/// name), minus the ones the call names: what a call's facts report as `hiddenSecrets`, and what Linux masks. macOS
+/// denies the same names at any depth, and these paths besides; Linux masks only these, since Landlock cannot deny one
+/// file inside a granted tree (docs/SANDBOX.md). A symlink at a root's top with a held name is listed, and the regular
+/// file it resolves to is held with it (Linux masks the target, since a bind lands there; a dangling link, or one to
+/// anything but a regular file, is neither). A hardlink deeper than a root's top is not seen (the gap).
 pub fn root_top_secrets(roots: &[PathBuf], allow_read: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = root_top_groups(roots, allow_read).into_iter().flatten().map(|m| m.path).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// One name of a file [`root_top_secrets`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The path, in its root's spelling.
+    pub path: PathBuf,
+    /// Whether the name itself is held (a dotenv or credential name), not only the file it reaches.
+    pub held_name: bool,
+}
+
+/// [`root_top_secrets`] by FILE: each group is every root-top name of one held file (a held-name symlink, its target,
+/// and the hardlinks sharing its inode), sorted. A `show` releases a group whole or not at all ([`resolve_hides`]): a
+/// template released while a held name still reaches it would be read through that name.
+pub fn root_top_groups(roots: &[PathBuf], allow_read: &[PathBuf]) -> Vec<Vec<Member>> {
     use std::os::unix::fs::MetadataExt;
-    let (mut named, mut linked, mut links) = (vec![], vec![], vec![]);
+    // A target inside a root is reported in that root's spelling (`/var` and not `/private/var` on macOS), so it is
+    // one path with the root's other entries and with what the call names, whichever root the link is in.
+    let reals: Vec<(PathBuf, PathBuf)> =
+        roots.iter().map(|r| (r.clone(), std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))).collect();
+    let spelled =
+        |t: PathBuf| reals.iter().find_map(|(r, real)| t.strip_prefix(real).ok().map(|rel| r.join(rel))).unwrap_or(t);
+    let held_name = |p: &Path| p.file_name().is_some_and(|n| is_dotenv_name(&n.to_string_lossy().to_lowercase()));
+    // (member, dev, ino): `named` hold their inode, `linked` (a plain-name hardlink) only join one that is held.
+    let (mut named, mut linked) = (vec![], vec![]);
     for r in roots {
         let Ok(rd) = std::fs::read_dir(r) else { continue };
-        // A target inside a root is reported in the root's own spelling (`/var` and not `/private/var` on macOS), so it
-        // is one path with the root's other entries and with what the call names.
-        let real = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
-        let spelled = |t: PathBuf| t.strip_prefix(&real).map(|rel| r.join(rel)).unwrap_or(t);
         for e in rd.flatten() {
             // `DirEntry::metadata` does not follow a symlink, so a link is not a file here.
             let Ok(md) = e.metadata() else { continue };
-            let held_name = is_dotenv_name(&e.file_name().to_string_lossy().to_lowercase());
-            if allow_read.contains(&e.path()) {
+            let path = e.path();
+            if allow_read.contains(&path) {
                 continue;
             }
-            if md.file_type().is_symlink() && held_name {
+            if md.file_type().is_symlink() && held_name(&path) {
                 // What a loader opening the link reads is its target: hold that file too, wherever it is.
-                let Ok(t) = std::fs::canonicalize(e.path()).map(spelled) else { continue };
+                let Ok(t) = std::fs::canonicalize(&path).map(spelled) else { continue };
                 let Ok(tm) = std::fs::metadata(&t) else { continue };
                 // `/proc` and `/dev` are the call's own inside the sandbox (a fresh procfs and device tree), so a link
                 // there reads the call's own state, and a mask of the host's path would fail the spawn.
                 let own = t.starts_with("/proc") || t.starts_with("/dev");
                 if tm.is_file() && !own && !allow_read.contains(&t) {
-                    links.push(e.path());
-                    named.push((t, tm.dev(), tm.ino()));
+                    named.push((Member { path, held_name: true }, tm.dev(), tm.ino()));
+                    named.push((Member { held_name: held_name(&t), path: t }, tm.dev(), tm.ino()));
                 }
                 continue;
             }
             if !md.is_file() {
                 continue;
             }
-            let entry = (e.path(), md.dev(), md.ino());
-            if held_name {
-                named.push(entry);
+            if held_name(&path) {
+                named.push((Member { path, held_name: true }, md.dev(), md.ino()));
             } else if md.nlink() > 1 {
-                linked.push(entry);
+                linked.push((Member { path, held_name: false }, md.dev(), md.ino()));
             }
         }
     }
-    let same = |a: &(PathBuf, u64, u64)| named.iter().any(|b| a.1 == b.1 && a.2 == b.2);
-    let mut out: Vec<PathBuf> = linked.iter().filter(|l| same(l)).map(|l| l.0.clone()).collect();
-    out.extend(links);
-    out.extend(named.into_iter().map(|n| n.0));
-    out.sort();
-    out.dedup();
-    out
+    let mut files: Vec<(u64, u64)> = named.iter().map(|n| (n.1, n.2)).collect();
+    files.sort();
+    files.dedup();
+    files
+        .into_iter()
+        .map(|f| {
+            let mut g: Vec<Member> =
+                named.iter().chain(&linked).filter(|m| (m.1, m.2) == f).map(|m| m.0.clone()).collect();
+            g.sort_by(|a, b| a.path.cmp(&b.path).then(b.held_name.cmp(&a.held_name)));
+            // One path is one member: a target listed under its own held name too keeps the held flag.
+            g.dedup_by(|b, a| a.path == b.path);
+            g
+        })
+        .collect()
 }
 
 /// The most paths the `hide` entries of one call may match in all: past it a spawn fails, never masking some and
@@ -695,8 +724,39 @@ pub struct Hides {
     /// The realpath of a held path where it differs from the path (a symlink, or a path through a symlinked
     /// directory). Seatbelt matches the real path, so macOS denies these by name besides the patterns.
     pub targets: Vec<PathBuf>,
-    /// The default holds at a root's top ([`root_top_secrets`]) that a `show` decides: neither denied nor masked.
+    /// The default holds at a root's top ([`root_top_secrets`]) that a `show` released: neither denied nor masked. A
+    /// group ([`root_top_groups`]) is released whole, when the list decides each of its held members a `show`.
     pub shown: Vec<PathBuf>,
+    /// The shows that decide a member of a group the list does not release: what the call's answers report as
+    /// `unappliedShows`, since the file stays held.
+    pub unapplied: Vec<Unapplied>,
+}
+
+/// A `show` that decided a member of a held group but could not release it (PROTOCOL.md, "The hide list").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unapplied {
+    /// The show entry's id.
+    pub id: String,
+    /// A member that still holds the file: a held name no `show` decides, or one a `hide` decides.
+    pub link: PathBuf,
+    /// That `hide`'s id; `None` for a held name's default hold.
+    pub held_by: Option<String>,
+}
+
+impl Hides {
+    /// `unapplied` as the protocol spells it: `[{ id, link, heldBy? }]`.
+    pub fn unapplied_json(&self) -> serde_json::Value {
+        self.unapplied
+            .iter()
+            .map(|u| {
+                let mut v = serde_json::json!({ "id": u.id, "link": u.link });
+                if let Some(h) = &u.held_by {
+                    v["heldBy"] = serde_json::json!(h);
+                }
+                v
+            })
+            .collect()
+    }
 }
 
 /// Resolves `list` (ascending precedence) for one call against the tree now. Each `hide` is walked
@@ -753,12 +813,41 @@ pub fn resolve_hides(
             ));
         }
     }
-    h.shown = root_top_secrets(roots, named)
-        .into_iter()
-        .filter(|r| hide_list::decide(&list, &r.to_string_lossy()).is_some_and(|d| d.effect == Effect::Show))
-        .collect();
+    // A group is released only when every held member (a held name, or one a `hide` decides) is decided `show`; the
+    // other members go with them. Otherwise each `show` that decided a member is reported against each member still
+    // holding the file, and the group stays held.
+    for g in root_top_groups(roots, named) {
+        let decided: Vec<Option<&Entry>> =
+            g.iter().map(|m| hide_list::decide(&list, &m.path.to_string_lossy())).collect();
+        let shows: Vec<&str> =
+            decided.iter().flatten().filter(|e| e.effect == Effect::Show).map(|e| e.id.as_str()).collect();
+        if shows.is_empty() {
+            continue;
+        }
+        let holding: Vec<(&Member, Option<&Entry>)> = g
+            .iter()
+            .zip(&decided)
+            .filter(|(m, d)| match d {
+                Some(e) => e.effect == Effect::Hide,
+                None => m.held_name,
+            })
+            .map(|(m, d)| (m, *d))
+            .collect();
+        if holding.is_empty() {
+            h.shown.extend(g.into_iter().map(|m| m.path));
+            continue;
+        }
+        for id in shows {
+            for (m, d) in &holding {
+                let u = Unapplied { id: id.to_string(), link: m.path.clone(), held_by: d.map(|e| e.id.clone()) };
+                if !h.unapplied.contains(&u) {
+                    h.unapplied.push(u);
+                }
+            }
+        }
+    }
     h.list = list;
-    for v in [&mut h.held, &mut h.masks, &mut h.targets] {
+    for v in [&mut h.held, &mut h.masks, &mut h.targets, &mut h.shown] {
         v.sort();
         v.dedup();
     }
@@ -1205,6 +1294,63 @@ mod tests {
         assert_eq!(h.masks, vec![r.join("n/a.txt")]);
         assert_eq!(h.shown, vec![r.join(".env")]);
         assert!(h.targets.is_empty());
+    }
+
+    #[test]
+    fn root_top_groups_are_one_file_under_every_root_top_name_with_which_names_are_held() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        std::fs::write(r.join(".env.example"), "T").unwrap();
+        symlink(".env.example", r.join(".env")).unwrap();
+        std::fs::write(r.join(".netrc"), "N").unwrap();
+        std::fs::hard_link(r.join(".netrc"), r.join("notes.txt")).unwrap();
+        let m = |p: &str, held_name: bool| Member { path: r.join(p), held_name };
+        let roots = std::slice::from_ref(&r);
+        let mut got = root_top_groups(roots, &[]);
+        got.sort_by(|a, b| a[0].path.cmp(&b[0].path));
+        assert_eq!(
+            got,
+            vec![vec![m(".env", true), m(".env.example", false)], vec![m(".netrc", true), m("notes.txt", false)]]
+        );
+        assert_eq!(root_top_groups(roots, &[r.join(".env.example")]).len(), 1, "a named target takes its link's group");
+    }
+
+    #[test]
+    fn resolve_hides_releases_a_group_whole_or_reports_each_show_against_each_holding_member() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        std::fs::write(r.join(".env.example"), "T").unwrap();
+        symlink(".env.example", r.join(".env")).unwrap();
+        let (env, tpl) = (r.join(".env"), r.join(".env.example"));
+        let roots = std::slice::from_ref(&r);
+        let un = |id: &str, link: &Path, by: Option<&str>| Unapplied {
+            id: id.into(),
+            link: link.to_path_buf(),
+            held_by: by.map(String::from),
+        };
+        let p = |x: &Path| x.to_string_lossy().into_owned();
+        // The held name shown: both names released, nothing reported.
+        let h = resolve_hides(vec![entry("s1", Effect::Show, &p(&env))], roots, &[], true).unwrap();
+        assert_eq!((h.shown, h.unapplied), (vec![env.clone(), tpl.clone()], vec![]));
+        // The template alone shown: held, reported against the link, no rule as the cause.
+        let h = resolve_hides(vec![entry("s1", Effect::Show, &p(&tpl))], roots, &[], true).unwrap();
+        assert_eq!((h.shown, h.unapplied), (vec![], vec![un("s1", &env, None)]));
+        // Both shown, but a later hide decides the template: held, reported against it with the hide's id.
+        let list =
+            vec![entry("s1", Effect::Show, &format!("{}/.env*", r.display())), entry("h1", Effect::Hide, &p(&tpl))];
+        let h = resolve_hides(list, roots, &[], true).unwrap();
+        assert_eq!((h.shown, h.unapplied), (vec![], vec![un("s1", &tpl, Some("h1"))]));
+        // A call that names the template names the group away: nothing to release, nothing reported.
+        let h =
+            resolve_hides(vec![entry("s1", Effect::Show, &p(&tpl))], roots, std::slice::from_ref(&tpl), true).unwrap();
+        assert_eq!((h.shown, h.unapplied), (vec![], vec![]));
+        let j = Hides { unapplied: vec![un("s1", &env, None), un("s2", &tpl, Some("h1"))], ..Hides::default() };
+        assert_eq!(
+            j.unapplied_json(),
+            serde_json::json!([{ "id": "s1", "link": env }, { "id": "s2", "link": tpl, "heldBy": "h1" }])
+        );
     }
 
     #[test]
