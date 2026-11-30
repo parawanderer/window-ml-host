@@ -1003,6 +1003,13 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         }
         // A `show` releases a default hold, never a name that runs code later.
         p.push(format!("(deny file-write* {})", deny_write.join(" ")));
+        // A `show` whose group stays held releases no write either: a rename needs no read, so moving a linked
+        // template to a plain name would let the next command read it.
+        let unshown: Vec<String> =
+            root_top_secrets(&plan.roots, &hides.shown).iter().map(|h| format!("(literal {})", lit(h))).collect();
+        if !unshown.is_empty() {
+            p.push(format!("(deny file-write* {})", unshown.join(" ")));
+        }
     }
     // Renaming `.git` itself is an unlink of that path; with this, a hook cannot be planted by moving the directory.
     p.push(format!("(deny file-write-unlink {})", re(&format!("/{}$", ci(".git")))));
