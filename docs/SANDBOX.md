@@ -58,7 +58,7 @@ one that names it, a `hide` by the path or an ancestor and a `show` by the path 
 | | macOS (Seatbelt) | Linux (bubblewrap) |
 | --- | --- | --- |
 | `hide` | a read deny and a write deny by regex, one rule per entry in list order, after the dotenv templates are reopened; a held path whose realpath differs (a symlink, a path through a symlinked directory) is denied by `subpath` besides, since Seatbelt matches the real path | walked at spawn (`hide_list::walk`: no symlink entered, no name skipped), each match the list decides as a hide masked: a directory with a tmpfs, a file with `/dev/null`, a symlink's file or directory in its place; more than 256 matches in all, or a walk past 100,000 entries, is `SandboxFailed` naming the entry |
-| `show` | a read allow by regex, and a write allow by regex inside the roots only, in list order; then the credential directories, the held output and every root-top secret no `show` decided are denied again, and every protected name is write-denied again | a root-top secret a `show` decides is not masked; a `show` under a masked directory is not released |
+| `show` | a read allow by regex, and a write allow by regex inside the roots only, in list order; then the credential directories, the held output and every root-top secret the list did not release are denied again (reading and writing: a root-top file is released only with its whole group, PROTOCOL.md "A linked file is released whole or not at all"), and every protected name is write-denied again | a root-top secret is not masked once the list releases its whole group; a `show` under a masked directory is not released |
 | A path the call names that a `hide` holds | `paths[].hiddenBy`; the worker asks, and the approved call reads it by `literal`, last | the same, bound back read-only over the mask |
 | `hiddenSecrets` | every held match, as spelled, with the root-top secrets | the same |
 
@@ -339,6 +339,14 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   `host-sandbox`; its calls are then inside both. Found by the red-team session, 2026-10-22.
 - **The child reopens its arguments by name**, so a symlink swapped between `spawn` (facts) and `start` can redirect it.
   The sandbox bounds where that redirect can WRITE; on the plain host nothing does, and every call asks there anyway.
+- **On Linux a call can rename or remove a held-name link in a writable root, and the template it pointed at is not
+  held from the next call on.** `mv .env sub/y` or `rm .env` with `.env -> .env.example` succeeds: bubblewrap masks the
+  link's target, since a bind lands there, and cannot mask the link itself. The next call finds no held name reaching
+  the template, so the template reads as an ordinary template. macOS refuses both (the link's `deny file-write*`
+  literal). A hardlink of the link (`ln .env sub/l`) succeeds on Linux too; it is a second symlink with the same
+  relative target, and reads nothing while `.env` still holds the template. Nothing is repaired yet:
+  window-ml-host#64; the rows are in tests/redteam_linked_template.rs
+  (`a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold` and its neighbours).
 
 ## Container mode: what each runner would need on macOS (not chosen, not built)
 

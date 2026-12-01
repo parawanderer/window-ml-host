@@ -372,6 +372,28 @@ fn a_show_does_not_make_a_protected_name_writable() {
     h.close();
 }
 
+/// A `show` the group rule leaves unapplied releases no write: moving a linked template to a plain name, which needs
+/// no read, would let the same call read it there. Showing every held member releases the move.
+#[test]
+fn an_unapplied_show_does_not_let_a_linked_template_be_moved_out_of_its_hold() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".env.example"), "TEMPLATE\n").unwrap();
+    std::os::unix::fs::symlink(".env.example", r.join(".env")).unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let mv = "mkdir -p sub; mv .env.example sub/x 2>/dev/null; cat sub/x 2>/dev/null";
+    let hide = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f, d) = h.run(json!({ "argv": ["sh", "-c", mv], "cwd": r, "hideList": hide }));
+    assert_eq!(f["unappliedShows"], json!([{ "id": "s1", "link": r.join(".env") }]), "{f}");
+    let out = text(&h.read_all(&d["stdout"]));
+    assert!(!out.contains("TEMPLATE"), "moved and read: {out}");
+    assert!(r.join(".env.example").exists(), "the template was moved");
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let (f, d) = h.run(json!({ "argv": ["sh", "-c", mv], "cwd": r, "hideList": both }));
+    assert_eq!(f["unappliedShows"], json!([]), "{f}");
+    assert_eq!(text(&h.read_all(&d["stdout"])), "TEMPLATE\n", "a released group must move: {d}");
+    h.close();
+}
+
 // --- precedence: the last entry that names a path decides ---
 
 /// A later `hide` over an earlier `show` of the same file holds it.

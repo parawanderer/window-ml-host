@@ -135,6 +135,7 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "sandboxed": true,
   "placement": "host-sandbox",                  // "host-sandbox" | "host-plain": the enforcer whose bound applies (EFFECTS.md)
   "hiddenSecrets": ["/Users/me/proj/.env"],     // the files the sandbox holds unreadable: a root's top, and each `hide` match; [] unsandboxed
+  "unappliedShows": [],                         // each `show` that could not release a linked file: see "The hide list"; [] when none
   "memoryBound": 536870912,                     // the bound the call will run under, after clamping
   "onOwnerLoss": { "policy": "orphan", "timeoutMs": 60000 },
   "owner": { "session": "…", "run": "…", "step": 3 },        // as given; null when none was
@@ -152,8 +153,10 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   regular file it resolves to, which may be outside every root; the link is held through that target (on Linux the
   target is masked and the link is not), so a listed path is held but is not always itself a mask. A hidden file's read
   fails, with EPERM on macOS and EACCES on Linux, and this list says which file and why. A path named in `pathArgs` is
-  readable by every process of the call, not only the program given it: the approval is the control. `[]` for an
-  unsandboxed call (docs/SANDBOX.md).
+  readable by every process of the call, not only the program given it: the approval is the control. A named symlink is
+  named by both its paths, the link's own path and what it resolves to (`paths[].link` and `.path`; `link` is present
+  only when the argument's last component is a symlink, "A path is resolved" below). `[]` for an unsandboxed call
+  (docs/SANDBOX.md).
 - **`tilde`** lists each argument that began with `~`, in argv order and then `cwd`: `{ "index": 1, "from": "~/notes.txt",
   "to": "/Users/me/notes.txt" }`. `index` is `number | "cwd" | "path"`: the argv position, the string `"cwd"` for the `cwd` argument, or, in `put`'s facts, `"path"` for its `path`.
   The host rewrites argv and `cwd` before it resolves anything, so `argv`, `paths[].given`, the facts' paths and the
@@ -250,8 +253,21 @@ readable what the person hid.
   here; the host's own match (for `hiddenBy` and `hiddenSecrets`) is case-sensitive, as the extension's is.
 - **`show`** releases a default hold on what it matches (a dotenv name, a credential file at a root's top, a held
   link's target, a linked template), readable and writable, and it is not listed in `hiddenSecrets`. A credential
-  directory and the masks under `$HOME` are never released. On Linux a `show` under a directory a `hide` masks is not
-  released: the mask is the directory's, and the person removes or narrows the `hide`.
+  directory and the masks under `$HOME` are never released.
+- **A linked file is released whole or not at all.** The default holds at a root's top that reach one file form a group:
+  a held-name symlink, the file it resolves to, and the root-top hardlinks sharing its inode. A member is held when its
+  name is held (a dotenv name or a credential file) or a `hide` decides it. The group is released only when the list
+  decides every held member a `show`, and its other members (a template the link resolves to, a plain-name hardlink) are
+  released with them: `show .env` releases `.env -> .env.example` through both names. Otherwise no member is released,
+  the call still runs, and each `show` that decided a member is reported against each member still holding the file as
+  `unappliedShows: [{ "id": "<the show's id>", "link": "<that member>", "heldBy": "<the hide's id>" }]`, `heldBy` absent
+  for a held name's default hold. `show .env.example` beside `.env -> .env.example` is one such entry, `{ "id": …,
+  "link": "<root>/.env" }`. The list is in `spawn`'s facts, in `start`'s answer, and per stage in `pipe`'s answer;
+  `start` and `pipe` carry the list the call was started under, which on Linux is resolved again then (below), so a link
+  made between `spawn` and `start` is reported there. A member the call names is released by the naming and is no
+  member. Paths and ids only, never a file's content; `[]` when nothing is unapplied, and for an unsandboxed call. On
+  Linux a `show` under a directory a `hide` masks is not released: the mask is the directory's, and the person removes
+  or narrows the `hide`.
 - **A path argument** whose resolved path a `hide` holds has `"hiddenBy": "<id>"` in its `paths` entry and is
   re-allowed for that call when the call is started, as a named secret is: the worker asks first and names the entry.
 - **An unsandboxed call** (`host-plain`) applies no entry, as it applies no default.
@@ -321,7 +337,8 @@ reports `"envelope": { "write": …, "exec": "program-only", "profile": "credent
 
 ### `start`: run it
 
-`args: { "id": "c3" }` → `{ "id": "c3", "pid": 4242 }`, then a `done` event when it ends. Sent by the worker only after
+`args: { "id": "c3" }` → `{ "id": "c3", "pid": 4242, "unappliedShows": [] }`, then a `done` event when it ends
+(`unappliedShows`: "The hide list"; absent from an older host). Sent by the worker only after
 its verdict. **The host spawns nothing without it.** A second `start` of the same id fails `UnknownId`.
 
 What the host enforces whatever the verdict was: argv executed directly with no shell, git's `core.fsmonitor` off and
@@ -368,7 +385,8 @@ card. Then, instead of `start`:
 args:  { "ids": ["c3", "c4", "c5"] }                  // 2 to 16 distinct ids, in pipeline order
 args:  { "ids": ["c3", "c4", "c5"],                   // optional per-stage envelopes, same length as ids
          "envelopes": [null, { "write": "roots", "exec": "program-only" }, { "write": "none", "exec": "any" }] }
-value: { "ids": ["c3", "c4", "c5"], "pids": [4242, 4243, 4244] }
+value: { "ids": ["c3", "c4", "c5"], "pids": [4242, 4243, 4244],
+         "unappliedShows": [[], [], []] }             // per stage, as under `start`; absent from an older host
 ```
 
 `envelopes[i]` is `null` (that stage keeps today's floor) or an envelope object as under `start`. Present means the
