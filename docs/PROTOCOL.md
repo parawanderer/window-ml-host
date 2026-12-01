@@ -2,7 +2,7 @@
 
 What the extension's service worker and `wmlhost` say to each other over native messaging. The design behind it, and why
 the host resolves facts but never decides, is window-ml's
-[`SHELL.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SHELL.md); this file is the wire as built.
+[`SHELL.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SHELL.md); this file is the wire as built.
 
 ## Framing
 
@@ -19,7 +19,7 @@ and the held output is deleted.
 
 ## Calls and answers
 
-The shapes follow window-ml's [`ML_WIRE.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/ML_WIRE.md):
+The shapes follow window-ml's [`ML_WIRE.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/ML_WIRE.md):
 the extension sends a call with a sequence number, and the host answers that number once, with a value or an error.
 
 ```jsonc
@@ -501,7 +501,7 @@ The temp file is deleted by `discard`, by TTL expiry, by a failed `commit`, by a
 
 A mount is a directory inside a configured root that the host holds open for one chat session, so a cell's file request
 is resolved against a descriptor the host already has instead of a path it must re-trust. The design is window-ml's
-[`FILE_ATTACHMENTS.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/FILE_ATTACHMENTS.md), "What
+[`FILE_ATTACHMENTS.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/FILE_ATTACHMENTS.md), "What
 window-ml-host must do for mounts, `/files` and `ml.sh` diffs" (H1 to H8). The split is the one `spawn` has: the host
 resolves facts and refuses what no policy may lift; whether a read or write is free or asks the person is the worker's
 judgment, made over the facts and sent back as a `basis`. Offered over a native connection only: over the hub the eight
@@ -667,7 +667,7 @@ Without one: the rename refuses to replace (as a put's `replace: false` does), a
 no OS call does both, so a writer that lands between them is lost. The window is the two syscalls; nothing closes it.
 
 **The splice** (window-ml
-[`SECRET_HANDLES.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
+[`SECRET_HANDLES.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
 value written back to its own file is restored", ruling 100). A store's `commit` may carry `splice: { parts }`, which
 restores bytes of the file the commit replaces into the bytes sent, so a value the model only ever read redacted keeps
 its real bytes when the model writes the file back. No value crosses from the worker: it reads the file with `fetch`,
