@@ -744,7 +744,10 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     } else {
         // To be measured by CI's ubuntu job (expected CODE=0, `.env` gone); rewrite to the macOS leg's refusal when
         // #64 is repaired.
-        assert!(out.contains("CODE=0"), "Linux: the held-name link was not removable; the stated limit changed (#64): {out} {err}");
+        assert!(
+            out.contains("CODE=0"),
+            "Linux: the held-name link was not removable; the stated limit changed (#64): {out} {err}"
+        );
         assert!(out.trim() == "CODE=0", "the removal printed more than its code: {out} {err}");
         assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
     }
