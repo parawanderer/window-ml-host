@@ -15,7 +15,7 @@ set -eu
 
 TAG="@TAG@"
 case "$TAG" in @*) echo "install.sh: this is the template; use install.sh from a release (docs/INSTALL.md)" >&2; exit 1 ;; esac
-REPO="parawanderer/window-ml-host"
+REPO="wanderdev0/window-ml-host"
 # WMLHOST_BASE_URL replaces the download location for the tests; the sha256 below still has to match.
 BASE="${WMLHOST_BASE_URL:-https://github.com/$REPO/releases/download/$TAG}"
 

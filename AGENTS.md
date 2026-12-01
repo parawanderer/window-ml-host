@@ -1,7 +1,7 @@
 # AGENTS.md: window-ml-host
 
 window.ml's process host. What it is: [README.md](README.md). It is one part of
-[window-ml](https://github.com/parawanderer/window-ml), and **window-ml's AGENTS.md holds the rules that apply to both**
+[window-ml](https://github.com/wanderdev0/window-ml), and **window-ml's AGENTS.md holds the rules that apply to both**
 (branch + PR + CI, one clone per session, every GitHub post naming its session). This file holds only what is specific
 here. The design stays in window-ml's `docs/spec/` (`SHELL.md`, `PROGRAM_MANIFEST.md`, `EFFECTS.md`); do not copy it
 here, link to it.

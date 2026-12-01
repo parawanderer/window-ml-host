@@ -5,7 +5,7 @@ description = "window.ml's describer: what an argv does, read from a program man
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/parawanderer/window-ml-host"
+repository = "https://github.com/wanderdev0/window-ml-host"
 publish = false
 
 [dependencies]

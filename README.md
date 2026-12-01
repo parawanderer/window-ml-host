@@ -1,12 +1,12 @@
 # window-ml-host
 
-The process host for [window.ml](https://github.com/parawanderer/window-ml): a native program that the extension
+The process host for [window.ml](https://github.com/wanderdev0/window-ml): a native program that the extension
 reaches over Chrome's native messaging to run programs on this machine. The extension sends an argv; the host answers
 with the RESOLVED FACTS (the program after `PATH` lookup, `cwd` and path arguments against the workspace roots, the
 secret flags, whether the OS sandbox applies); the extension's worker decides; the host runs the call only on an
 explicit `start`, under the OS sandbox, and keeps its output as pointers read by range.
 
-The design is window-ml's [`SHELL.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SHELL.md). This
+The design is window-ml's [`SHELL.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SHELL.md). This
 repository holds:
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md): the wire, call by call.
@@ -36,7 +36,7 @@ The extension does not use the host yet: its side waits on the `ml` wire protoco
 ## Hub
 
 A hub is not an execution environment, and an execution environment is not a hub. `cargo build` with default
-features compiles no crate from [window-ml-hub](https://github.com/parawanderer/window-ml-hub)
+features compiles no crate from [window-ml-hub](https://github.com/wanderdev0/window-ml-hub)
 (`tools/check-no-hub.sh`, in CI); the hub transport is the optional `hub` feature, and its end-to-end tests are their
 own crate (`hub-tests/`, `cargo test -p wmlhost-hub-tests`) so the default `cargo test` does not build a hub either.
 How the host lives on a hub, and what only the person at this machine decides: [`docs/HUB.md`](docs/HUB.md).

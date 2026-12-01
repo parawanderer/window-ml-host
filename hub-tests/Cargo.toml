@@ -11,11 +11,11 @@ publish = false
 
 [dev-dependencies]
 window-ml-host = { path = "..", default-features = false, features = ["native", "hub"] }
-wmlhub = { git = "https://github.com/parawanderer/window-ml-hub", tag = "v0.4.3" }
-wmlhub-client = { git = "https://github.com/parawanderer/window-ml-hub", tag = "v0.4.3" }
-wmlhub-keys = { git = "https://github.com/parawanderer/window-ml-hub", tag = "v0.4.3" }
-wmlhub-proto = { git = "https://github.com/parawanderer/window-ml-hub", tag = "v0.4.3" }
-wmlhub-seal = { git = "https://github.com/parawanderer/window-ml-hub", tag = "v0.4.3" }
+wmlhub = { git = "https://github.com/wanderdev0/window-ml-hub", tag = "v0.4.3" }
+wmlhub-client = { git = "https://github.com/wanderdev0/window-ml-hub", tag = "v0.4.3" }
+wmlhub-keys = { git = "https://github.com/wanderdev0/window-ml-hub", tag = "v0.4.3" }
+wmlhub-proto = { git = "https://github.com/wanderdev0/window-ml-hub", tag = "v0.4.3" }
+wmlhub-seal = { git = "https://github.com/wanderdev0/window-ml-hub", tag = "v0.4.3" }
 tokio = { version = "1.53.3", features = ["macros", "net", "rt-multi-thread", "time"] }
 tempfile = "3.27.0"
 serde_json = "1.0.154"
