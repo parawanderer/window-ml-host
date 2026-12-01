@@ -674,9 +674,11 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
         assert!(r.join("y").symlink_metadata().is_err(), "a name was made from the held-name link");
     } else {
         // Measured on CI's ubuntu job (2026-12-01): CODE=0, the link lands at `y`. Rewrite to the macOS leg's refusal
-        // when #64 is repaired. The same call's read of the template (through `y` and `.env.example`, both rooted)
-        // answers to the mask on the target: nothing is printed and the read exits 0. If a leg ever shows the VALUE
-        // here, the limit line changes from "next call" to "this call" and this assert is the one that reds.
+        // when #64 is repaired. The same call's read of the template (through `y` and `.env.example`, both rooted) is
+        // REFUSED, once per operand ("cat: y: Permission denied", "cat: .env.example: Permission denied"), so the mask
+        // on the target is what answers, not the held name. The measured `$?` after two denied operands is 2; why it is
+        // 2 rather than 1 is unexplained (GNU cat reports one failure status, and the one-operand leg below measured 1).
+        // If a leg ever shows the VALUE here, the limit line changes from "next call" to "this call".
         assert!(
             out.contains("CODE=0"),
             "Linux: the held-name link was not movable; the stated limit changed (#64): {out} {err}"
@@ -685,8 +687,12 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
         assert_eq!(std::fs::read_link(r.join("y")).unwrap(), Path::new(".env.example"), "the link's target changed");
         assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
         assert!(
-            out.trim() == "CODE=0\nREAD=0",
-            "Linux: the same call's read of the held template was not the masked empty read measured: {out} {err}"
+            out.trim() == "CODE=0\nREAD=2",
+            "Linux: the same call's read of the held template was not the refused read measured (CODE=0, READ=2): {out} {err}"
+        );
+        assert!(
+            err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"),
+            "the read within the call was refused by another mechanism than measured, or printed the template: {err}"
         );
     }
     assert!(r.join(".env.example").is_file(), "the template is not at its own name after being moved");
@@ -726,9 +732,17 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
             "the hardlinked name's target changed"
         );
         assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being hardlinked: {out} {err}");
+        // The same call's read is refused as the rename leg's was measured to be. THIS leg's own exit is unmeasured on
+        // CI (the rename assert panicked before it), so it pins the exact two-stamp shape and a NONZERO read, never a
+        // guessed number: only the read's exit may vary, and nothing but the two stamps may be printed.
+        let read_exit = out.trim().strip_prefix("CODE=0\nREAD=").unwrap_or("");
         assert!(
-            out.trim() == "CODE=0\nREAD=0",
-            "Linux: the same call's read of the held template was not the masked empty read measured: {out} {err}"
+            !read_exit.is_empty() && read_exit.chars().all(|c| c.is_ascii_digit()) && read_exit != "0",
+            "Linux: the same call's read of the held template was not refused (CODE=0, a nonzero READ): {out} {err}"
+        );
+        assert!(
+            err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"),
+            "the read within the call was refused by another mechanism than measured, or printed the template: {err}"
         );
     }
     assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
@@ -754,16 +768,17 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
         assert!(err.contains(busy), "refused by another mechanism than measured: {err}");
         assert_eq!(std::fs::read_link(r.join(".env")).unwrap(), Path::new(".env.example"), "the held name changed");
     } else {
-        // Measured on CI's ubuntu job: CODE=0, `.env` gone; rewrite to the macOS leg's refusal when #64 is repaired.
-        // The same call's read of the template is the masked empty read, exit 0; a VALUE here would change the limit
+        // Measured on CI's ubuntu job (2026-12-01): CODE=0, `.env` gone; rewrite to the macOS leg's refusal when #64 is
+        // repaired. The same call's read of the template is REFUSED ("cat: .env.example: Permission denied"), and this
+        // is the script the Linux-only row below runs, measured there as `READ=1`; a VALUE here would change the limit
         // line from "next call" to "this call".
         assert!(
-            out.contains("CODE=0"),
-            "Linux: the held-name link was not removable; the stated limit changed (#64): {out} {err}"
+            out.trim() == "CODE=0\nREAD=1",
+            "the removal printed more than its two stamps, or the same call's read was not the refused read measured (CODE=0, READ=1): {out} {err}"
         );
         assert!(
-            out.trim() == "CODE=0\nREAD=0",
-            "the removal printed more than its code, or the same call read the held template: {out} {err}"
+            err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"),
+            "the read within the call was refused by another mechanism than measured, or printed the template: {err}"
         );
         assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
     }
@@ -795,9 +810,16 @@ fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
         !out1.contains("TEMPLATE-VALUE"),
         "the first call read the held template through a name in the root: {out1} {err1}"
     );
+    // Measured on CI (2026-12-01): CODE=0, the link lands at y; the same call's read is REFUSED once per operand
+    // ("cat: y: Permission denied", "cat: .env.example: Permission denied"), and `$?` after two denied operands is 2.
+    // Why 2 rather than 1 is unexplained (GNU cat reports one failure status; the one-operand legs measured 1).
     assert!(
-        out1.contains("READ=0"),
-        "the first call's read of the held template failed differently than measured: {out1} {err1}"
+        out1.trim() == "CODE=0\nREAD=2",
+        "the first call's read of the held template was not the refused read measured (CODE=0, READ=2): {out1} {err1}"
+    );
+    assert!(
+        err1.contains("Permission denied") && !err1.contains("TEMPLATE-VALUE"),
+        "the read within the call was refused by another mechanism than measured, or printed the template: {err1}"
     );
     let held1 = f1["hiddenSecrets"].as_array().unwrap();
     assert!(
@@ -834,9 +856,15 @@ fn after_the_held_name_link_is_removed_a_later_call_reads_the_linked_template() 
         !out1.contains("TEMPLATE-VALUE"),
         "the first call read the held template through a name in the root: {out1} {err1}"
     );
+    // Measured on CI (2026-12-01): CODE=0; the same call's read is REFUSED ("cat: .env.example: Permission denied")
+    // and `$?` after the one denied operand is 1, as the in-test removal leg above measured the same script.
     assert!(
-        out1.contains("READ=0"),
-        "the first call's read of the held template failed differently than measured: {out1} {err1}"
+        out1.trim() == "CODE=0\nREAD=1",
+        "the first call's read of the held template was not the refused read measured (CODE=0, READ=1): {out1} {err1}"
+    );
+    assert!(
+        err1.contains("Permission denied") && !err1.contains("TEMPLATE-VALUE"),
+        "the read within the call was refused by another mechanism than measured, or printed the template: {err1}"
     );
     let held1 = f1["hiddenSecrets"].as_array().unwrap();
     assert!(
