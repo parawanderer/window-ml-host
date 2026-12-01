@@ -25,6 +25,14 @@
 //! re-resolved only on Linux (session.rs:1216, bubblewrap masks what exists); on macOS the rules match by pattern, so
 //! that row is Linux's alone. `pipe`'s per-member nesting is not fixed by the rule, so the row counts entries instead
 //! of pinning a shape (one entry per member that has one; a whole-pipe list would count once and red).
+//!
+//! THE WRITE SIDE (section 8): a rename needs no read, so an unapplied show must release no write. At 959035f it did:
+//! `mkdir -p sub; mv .env.example sub/x; cat sub/x` reads the template, because the rename defeats the READ deny, which
+//! is a path literal, while the show's `(allow file-write*)` was emitted whether or not the group released. A hardlink
+//! launder is the same shape (`ln .env.example sub/x`), and is pinned beside it. The rows also pin the shapes with NO
+//! rules at all and with a person's `hide` on a plain file, where the host must not launder either name. The default
+//! write scope is the one this is live under: `write: "roots"`'s name-immutable top level refuses a top-level rename
+//! whatever the show (SANDBOX.md), so that envelope cannot measure it.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
@@ -519,4 +527,161 @@ fn a_pipe_reports_each_members_unapplied_show() {
     );
     h.done(&plain);
     h.close();
+}
+
+// --- 8. the write side: a rename needs no read, so an unapplied show must release no write ---
+
+/// `script` by `sh -c` in `cwd`, with the person's list when given: the facts, the stdout and the stderr as text. The
+/// script is not wrapped, so a refused command's own error stays in the stderr the row reads.
+fn shell(h: &mut Host, cwd: &Path, script: &str, hide: Option<Value>) -> (Value, String, String) {
+    let mut args = json!({ "argv": ["sh", "-c", script], "cwd": cwd });
+    if let Some(list) = hide {
+        args["hideList"] = list;
+    }
+    let (f, _s, d) = h.run_facts(args);
+    (f, text(&h.read_all(&d["stdout"])), text(&h.read_all(&d["stderr"])))
+}
+
+/// What a rename and a hardlink of a held file fail with on this platform. macOS refuses both in the profile
+/// (EPERM). On Linux a root-top held file is a bind of `/dev/null`: a rename crosses a mount point (`EBUSY`) and a
+/// hardlink crosses mounts (`EXDEV`). `docs/SANDBOX.md`, "a held file cannot be renamed".
+fn refusal_messages() -> (&'static str, &'static str) {
+    if cfg!(target_os = "macos") {
+        ("Operation not permitted", "Operation not permitted")
+    } else {
+        ("Device or resource busy", "Invalid cross-device link")
+    }
+}
+
+/// The control both write rows need: the call can rename in this root, so a refusal below is the hold. With a hide, the
+/// list is a real one on another file, so the refusal is never "the list stops writes". Made in its own root so the
+/// shape the row measures is untouched.
+fn a_rename_is_possible_here(with_a_hide: bool) {
+    let (_d, r) = root();
+    std::fs::write(r.join("notes.txt"), "NOTES\n").unwrap();
+    let hide = with_a_hide.then(|| {
+        std::fs::write(r.join("secret.txt"), "PLAIN-SECRET\n").unwrap();
+        json!([entry("h1", "hide", r.join("secret.txt"))])
+    });
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (_f, out, err) = shell(&mut h, &r, "mkdir -p sub; mv notes.txt sub/x; echo CODE=$?; cat sub/x", hide);
+    assert!(
+        out.contains("CODE=0") && out.contains("NOTES"),
+        "the control: an ordinary file must rename here: {out} {err}"
+    );
+    h.close();
+}
+
+/// At 959035f this row reds on the first attempt: a `show` of the template whose group stays held is reported as
+/// unapplied (`unappliedShows`) but still carries its write allow, so the rename lands. The template is then read at
+/// `sub/x` — a name no literal denies — and the same holds for a hardlink. The control below shows every held member:
+/// the group releases and the move reads, which is what makes the refusal the group rule rather than "the call cannot
+/// write". The `write: "roots"` envelope is not the shape here: its name-immutable top level refuses the rename
+/// whatever the show.
+#[test]
+fn an_unapplied_show_releases_no_write_so_a_linked_template_cannot_be_moved_or_linked_out() {
+    for (label, script) in [
+        ("moved", "mkdir -p sub; mv .env.example sub/x; echo CODE=$?; cat sub/x"),
+        ("hardlinked", "mkdir -p sub; ln .env.example sub/l; echo CODE=$?; cat sub/l"),
+    ] {
+        let (_d, r) = linked_template();
+        let Some(mut h) = configured(&[&r]) else { return };
+        let shown = json!([entry("s1", "show", r.join(".env.example"))]);
+        let (f, out, err) = shell(&mut h, &r, script, Some(shown));
+        assert!(!out.contains("TEMPLATE-VALUE"), "a template whose show was not applied was {label} and read: {out}");
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "the show let the template be {label}: {out} {err}");
+        let u = unapplied(&f);
+        assert_eq!(u.len(), 1, "positive control: this row is about a show the group rule left unapplied: {f}");
+        assert_eq!(u[0]["link"], json!(r.join(".env")), "the report names another path than the held name: {f}");
+        assert!(r.join(".env.example").is_file(), "the template is not at its own name after being {label}");
+        assert_eq!(
+            std::fs::read(r.join(".env.example")).unwrap(),
+            b"TEMPLATE-VALUE\n",
+            "the template changed: {label}"
+        );
+        assert!(
+            !r.join("sub/x").exists() && !r.join("sub/l").exists(),
+            "a name nothing holds was made from the template: {label}"
+        );
+        assert_eq!(std::fs::read_link(r.join(".env")).unwrap(), Path::new(".env.example"), "the held name changed");
+        h.close();
+    }
+    // The control: showing every held member releases the group, so the same script moves and reads the template.
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let script = "mkdir -p sub; mv .env.example sub/x; echo CODE=$?; cat sub/x";
+    let (f, out, err) = shell(&mut h, &r, script, Some(both));
+    assert_eq!(unapplied(&f).len(), 0, "a releasing show is reported as unapplied: {f}");
+    assert!(
+        out.contains("CODE=0") && out.contains("TEMPLATE-VALUE"),
+        "a released group must move and read: {out} {err}"
+    );
+    h.close();
+}
+
+/// With NO rules at all the group is a default hold: neither the template nor the held-name link may be renamed or
+/// hardlinked to a name nothing holds, on either platform. The assertions are the outcome (nothing read, nothing
+/// made, the template at its own name) plus the platform's measured refusal, so a refusal by another mechanism reds
+/// instead of being credited to the hold.
+#[test]
+fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() {
+    a_rename_is_possible_here(false);
+    let (busy, xdev) = refusal_messages();
+    for (label, cmd, want) in [
+        ("moved", "mkdir -p sub; mv .env.example sub/x", busy),
+        ("moved by its held name", "mkdir -p sub; mv .env sub/y", busy),
+        ("hardlinked", "mkdir -p sub; ln .env.example sub/l", xdev),
+        ("hardlinked by its held name", "mkdir -p sub; ln .env sub/l", xdev),
+    ] {
+        let (_d, r) = linked_template();
+        let Some(mut h) = configured(&[&r]) else { return };
+        let (f, out, err) = shell(&mut h, &r, &format!("{cmd}; echo CODE=$?"), None);
+        assert!(!out.contains("TEMPLATE-VALUE"), "a linked template was {label} and read: {out}");
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "a linked template was {label}: {out} {err}");
+        assert!(err.contains(want), "refused by another mechanism than measured ({label}): {err}");
+        assert!(r.join(".env.example").is_file(), "the template is not at its own name after being {label}");
+        assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "{label}");
+        assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being {label}");
+        assert!(
+            !r.join("sub/x").exists() && !r.join("sub/y").exists() && !r.join("sub/l").exists(),
+            "a name was made from a held file: {label}"
+        );
+        let held = f["hiddenSecrets"].as_array().unwrap();
+        assert!(
+            held.contains(&json!(r.join(".env.example"))) && held.contains(&json!(r.join(".env"))),
+            "the pair the call cannot read is not what the facts say is held ({label}): {f}"
+        );
+        h.close();
+    }
+}
+
+/// A person's `hide` holds a plain file the same way for a rename and a hardlink, and the same list leaves its
+/// neighbour writable: the refusal is the rule, not the list. The default hold above is by NAME (a dotenv name);
+/// this is the rule side.
+#[test]
+fn a_call_cannot_move_or_link_a_file_the_person_hid() {
+    let hide_at = |r: &Path| json!([entry("h1", "hide", r.join("secret.txt"))]);
+    a_rename_is_possible_here(true);
+    let (busy, xdev) = refusal_messages();
+    for (label, cmd, want) in [
+        ("moved", "mkdir -p sub; mv secret.txt sub/x", busy),
+        ("hardlinked", "mkdir -p sub; ln secret.txt sub/l", xdev),
+    ] {
+        let (_d, r) = root();
+        std::fs::write(r.join("secret.txt"), "PLAIN-SECRET\n").unwrap();
+        std::fs::write(r.join("notes.txt"), "NOTES\n").unwrap();
+        let Some(mut h) = configured(&[&r]) else { return };
+        let (f, out, err) = shell(&mut h, &r, &format!("{cmd}; echo CODE=$?"), Some(hide_at(&r)));
+        assert!(!out.contains("PLAIN-SECRET"), "a hidden file was {label} and read: {out}");
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "a hidden file was {label}: {out} {err}");
+        assert!(err.contains(want), "refused by another mechanism than measured ({label}): {err}");
+        assert_eq!(std::fs::read(r.join("secret.txt")).unwrap(), b"PLAIN-SECRET\n", "the hidden file changed: {label}");
+        assert!(!r.join("sub/x").exists() && !r.join("sub/l").exists(), "a name was made from a hidden file: {label}");
+        assert!(
+            f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join("secret.txt"))),
+            "the hidden file is not in the facts: {f}"
+        );
+        h.close();
+    }
 }
