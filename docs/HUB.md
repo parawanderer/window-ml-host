@@ -3,8 +3,8 @@
 With the `hub` feature, `wmlhost` is also a desktop runtime on a window.ml hub: the same calls as over native
 messaging, carried as sealed commands from a principal holding the `desktop` scope, so that a browser on another
 machine (or an orchestrator) can run programs here. The design is window-ml's
-[`SHELL.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SHELL.md) ("Where processes run") and
-[`RUNTIME_HUB.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/RUNTIME_HUB.md); the rulings this
+[`SHELL.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SHELL.md) ("Where processes run") and
+[`RUNTIME_HUB.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/RUNTIME_HUB.md); the rulings this
 follows are window-ml's coordinator's of 2026-10-19.
 
 A hub is not an execution environment: the default build has no hub code (`tools/check-no-hub.sh`), and the hub

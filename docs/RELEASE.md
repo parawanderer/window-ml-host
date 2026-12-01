@@ -40,7 +40,7 @@ build-provenance attestation like the archives; window-ml pins its sha256 beside
 `vectorPin` tells it which vectors the build was held to.
 
 The binaries are not code-signed. Each archive has a build-provenance attestation: `gh attestation verify
-<archive> --repo parawanderer/window-ml-host` checks that this workflow built it at that tag. That is provenance. What
+<archive> --repo wanderdev0/window-ml-host` checks that this workflow built it at that tag. That is provenance. What
 a consumer gates on is a sha256 it pinned itself (below).
 
 ## A tag's bytes never change
@@ -59,7 +59,7 @@ and verifies every download against that:
 
 ```json
 {
-  "repo": "parawanderer/window-ml-host",
+  "repo": "wanderdev0/window-ml-host",
   "tag": "v0.7.0",
   "commit": "<the commit the tag points at>",
   "assets": {

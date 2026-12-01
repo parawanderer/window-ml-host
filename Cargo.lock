@@ -1463,7 +1463,7 @@ dependencies = [
 [[package]]
 name = "wmlhub"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "clap",
  "futures-util",
@@ -1481,7 +1481,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-box"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "prost-build",
  "protox",
@@ -1490,7 +1490,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-client"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1503,7 +1503,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-connector"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "clap",
  "getrandom",
@@ -1521,12 +1521,12 @@ dependencies = [
 [[package]]
 name = "wmlhub-frame"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 
 [[package]]
 name = "wmlhub-keys"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -1537,7 +1537,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-proto"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "bytes",
  "prost",
@@ -1549,7 +1549,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-relay"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "wmlhub-proto",
 ]
@@ -1557,7 +1557,7 @@ dependencies = [
 [[package]]
 name = "wmlhub-seal"
 version = "0.4.3"
-source = "git+https://github.com/parawanderer/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
+source = "git+https://github.com/wanderdev0/window-ml-hub?tag=v0.4.3#5151a1b874538596507979ed124684e3e21b163c"
 dependencies = [
  "aes-gcm",
  "getrandom",
