@@ -339,13 +339,19 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   `host-sandbox`; its calls are then inside both. Found by the red-team session, 2026-10-22.
 - **The child reopens its arguments by name**, so a symlink swapped between `spawn` (facts) and `start` can redirect it.
   The sandbox bounds where that redirect can WRITE; on the plain host nothing does, and every call asks there anyway.
-- **On Linux a call can rename or remove a held-name link in a writable root, and the template it pointed at is not
-  held from the next call on.** `mv .env sub/y` or `rm .env` with `.env -> .env.example` succeeds: bubblewrap masks the
-  link's target, since a bind lands there, and cannot mask the link itself. The next call finds no held name reaching
-  the template, so the template reads as an ordinary template. macOS refuses both (the link's `deny file-write*`
-  literal). A hardlink of the link (`ln .env sub/l`) succeeds on Linux too; it is a second symlink with the same
-  relative target, and reads nothing while `.env` still holds the template. Nothing is repaired yet:
-  window-ml-host#64; the rows are in tests/redteam_linked_template.rs
+- **On Linux a call can rename or remove a held-name link in a writable root, and the template it pointed at stays
+  held for the rest of the session, not past it.** `mv .env y` or `rm .env` with `.env -> .env.example` succeeds:
+  bubblewrap masks the link's target, since a bind lands there, and cannot mask the link itself. A hardlink of the link
+  (`ln .env l`) succeeds too, a second symlink with the same relative target. In the same call the template's read is
+  refused (EACCES) after each of the three, through `y`, `l` or `.env.example` (measured, window-ml-host's CI run
+  46724317536). The host remembers, by device and inode, each file it held at a root's top during a session, and
+  holds a root-top name with a remembered inode in that session's later calls, whether or not a held name still
+  reaches it. A `show` does not release such a file in that session once no held name reaches it: a standing `show
+  .env.example` would otherwise apply after the call removed `.env`, and the next call would read the template; the
+  show is reported in `unappliedShows` with `heldEarlier`. Not covered: a session started after the change, a change
+  made by another session's call in the same root, a file whose inode changes (a copy, an editor's replace), and
+  anything below a root's top. macOS refuses the rename and the removal (the link's `deny file-write*` literal). The
+  rows are in tests/redteam_linked_template.rs
   (`a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold` and its neighbours).
 
 ## Container mode: what each runner would need on macOS (not chosen, not built)

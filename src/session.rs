@@ -179,6 +179,10 @@ struct State {
     warden: bool,
     /// The port has closed: the ledger now holds only the orphans, and a call that still starts is killed at once.
     closed: bool,
+    /// Each root-top file a call of this session started under held, by (device, inode), and not released since: held
+    /// in the later calls under whatever root-top name it has then (docs/SANDBOX.md, "Limits, said plainly"). Never
+    /// pruned but by a `show` that releases the file: a reused inode number over-holds until the session ends.
+    held_inodes: sandbox::Earlier,
 }
 
 impl State {
@@ -295,6 +299,7 @@ where
             next_id: 1,
             warden: false,
             closed: false,
+            held_inodes: sandbox::Earlier::new(),
         }),
         tx,
         ledger,
@@ -753,16 +758,17 @@ impl Session {
             .flat_map(|p| ["path", "link"].map(|k| p[k].as_str().map(PathBuf::from)))
             .flatten()
             .collect();
+        let earlier = self.state.lock().unwrap().held_inodes.clone();
         let hides = if sandboxed && !hide_list.is_empty() {
             let strict = self.host.sandbox.kind == Some(sandbox::Kind::Bwrap);
-            sandbox::resolve_hides(hide_list, &config.roots, &named_secrets, strict)
+            sandbox::resolve_hides_with(hide_list, &config.roots, &named_secrets, strict, &earlier)
                 .map_err(|(_, m)| Fail("SandboxFailed", m))?
         } else {
-            sandbox::Hides::default()
+            sandbox::Hides { earlier, ..sandbox::Hides::default() }
         };
         let hidden_secrets: Vec<PathBuf> = if sandboxed {
             let unheld: Vec<PathBuf> = named_secrets.iter().chain(&hides.shown).cloned().collect();
-            let mut v = sandbox::root_top_secrets(&config.roots, &unheld);
+            let mut v = sandbox::root_top_secrets_with(&config.roots, &unheld, &hides.earlier);
             v.extend(hides.held.iter().cloned());
             v.sort();
             v.dedup();
@@ -950,7 +956,12 @@ impl Session {
         let mut out = Vec::new();
         // The files the sandbox holds at each root's top, a hardlink to a dotenv file among them: a name cannot show
         // that a template (or `notes.txt`) is one, so a path among these is secret whatever it is called.
-        let held = if list.is_empty() { vec![] } else { sandbox::root_top_secrets(roots, &[]) };
+        let held = if list.is_empty() {
+            vec![]
+        } else {
+            let earlier = self.state.lock().unwrap().held_inodes.clone();
+            sandbox::root_top_secrets_with(roots, &[], &earlier)
+        };
         for e in list {
             let i = e.get("arg").and_then(Value::as_u64).map(|i| i as usize);
             let Some(i) = i.filter(|i| (1..argv.len()).contains(i)) else {
@@ -1099,6 +1110,27 @@ impl Session {
         Ok(())
     }
 
+    /// Records in the session's memory each root-top file this call is held from, and forgets each one a `show`
+    /// released: a later call holds a remembered file under whatever root-top name it has then, so renaming or removing
+    /// the held-name link that reached it (which Linux cannot refuse) does not release it.
+    fn remember_held(&self, plan: &Plan, hides: &sandbox::Hides) {
+        use std::os::unix::fs::MetadataExt;
+        let unheld: Vec<PathBuf> = plan.allow_read.iter().chain(&hides.shown).cloned().collect();
+        let held: Vec<(u64, u64)> = sandbox::root_top_groups_with(&plan.roots, &unheld, &hides.earlier)
+            .iter()
+            .flatten()
+            .filter_map(|m| std::fs::metadata(&m.path).ok())
+            .map(|md| (md.dev(), md.ino()))
+            .collect();
+        let shown: Vec<(u64, u64)> =
+            hides.shown.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|md| (md.dev(), md.ino())).collect();
+        let mut st = self.state.lock().unwrap();
+        for f in shown {
+            st.held_inodes.remove(&f);
+        }
+        st.held_inodes.extend(held);
+    }
+
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
     /// as its standard input. With `pipe_out` its stdout is handed back as the next stage's stdin instead of being
     /// held, and with it the shows the sandbox it started under did not apply (`unappliedShows`). On failure nothing
@@ -1226,14 +1258,23 @@ impl Session {
             }
             // Linux masks only what exists, so the hides are walked again now: a file made since the spawn is held
             // too, and only one the call itself makes is not (PROTOCOL.md, "The hide list").
+            // The session's memory as it is now: a call since the spawn may have held more.
+            let earlier = self.state.lock().unwrap().held_inodes.clone();
             let hides = if self.host.sandbox.kind == Some(sandbox::Kind::Bwrap) && !p.hides.list.is_empty() {
-                match sandbox::resolve_hides(p.hides.list.clone(), &p.config.roots, &p.named_secrets, true) {
+                match sandbox::resolve_hides_with(
+                    p.hides.list.clone(),
+                    &p.config.roots,
+                    &p.named_secrets,
+                    true,
+                    &earlier,
+                ) {
                     Ok(h) => h,
                     Err((_, m)) => return failed(Fail("SandboxFailed", m)),
                 }
             } else {
-                p.hides.clone()
+                sandbox::Hides { earlier, ..p.hides.clone() }
             };
+            self.remember_held(&plan, &hides);
             unapplied = hides.unapplied_json();
             let Some((prog, args)) =
                 sandbox::wrap_with(&self.host.sandbox, &plan, &hides, &p.program, &p.argv[1..], &p.cwd)
@@ -2338,6 +2379,7 @@ mod tests {
             next_id: 1,
             warden: false,
             closed: false,
+            held_inodes: sandbox::Earlier::new(),
         };
         let mk = |id: &str| {
             let fd = put::open_parent(&real).unwrap();
