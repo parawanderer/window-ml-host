@@ -339,6 +339,14 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   `host-sandbox`; its calls are then inside both. Found by the red-team session, 2026-10-22.
 - **The child reopens its arguments by name**, so a symlink swapped between `spawn` (facts) and `start` can redirect it.
   The sandbox bounds where that redirect can WRITE; on the plain host nothing does, and every call asks there anyway.
+- **On Linux a call can rename or remove a held-name link in a writable root, and the template it pointed at is not
+  held from the next call on.** `mv .env sub/y` or `rm .env` with `.env -> .env.example` succeeds: bubblewrap masks the
+  link's target, since a bind lands there, and cannot mask the link itself. The next call finds no held name reaching
+  the template, so the template reads as an ordinary template. macOS refuses both (the link's `deny file-write*`
+  literal). A hardlink of the link (`ln .env sub/l`) succeeds on Linux too; it is a second symlink with the same
+  relative target, and reads nothing while `.env` still holds the template. Nothing is repaired yet:
+  window-ml-host#64; the rows are in tests/redteam_linked_template.rs
+  (`a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold` and its neighbours).
 
 ## Container mode: what each runner would need on macOS (not chosen, not built)
 
