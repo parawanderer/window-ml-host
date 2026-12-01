@@ -27,7 +27,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 out="$(sh "$w/install.sh" --extension-id $id --browser chromium)" || fail "happy path: $out"
 echo "$out" | grep -q 'sha256 verified' || fail "no verified line"
 echo "$out" | grep -q 'uninstall --browser chromium' || fail "no undo line"
-f="$(find "$HOME" -name com.parawanderer.window_ml_host.json)"; [ -n "$f" ] || fail "no manifest written"
+f="$(find "$HOME" -name dev.wander.window_ml_host.json)"; [ -n "$f" ] || fail "no manifest written"
 grep -q "chrome-extension://$id/" "$f" || fail "manifest does not name the extension"
 grep -q "\"path\": \"$HOME/.local/bin/wmlhost\"" "$f" || fail "manifest does not name the one installed path"
 [ -x "$HOME/.local/bin/wmlhost" ] || fail "no binary at the one path"
@@ -37,14 +37,14 @@ echo "$out" | grep -q 'export PATH=' || fail "no PATH line though the folder is 
 # A folder with a space in it reaches wmlhost whole: the manifest names the whole path.
 rm -f "$f"
 out="$(WMLHOST_BIN_DIR="$w/with space/bin" sh "$w/install.sh" --extension-id $id --browser chromium)" || fail "a bin folder with a space: $out"
-f="$(find "$HOME" -name com.parawanderer.window_ml_host.json)"
+f="$(find "$HOME" -name dev.wander.window_ml_host.json)"
 grep -q "\"path\": \"$w/with space/bin/wmlhost\"" "$f" || fail "the manifest does not name the whole path with a space"
 
 echo tampered >> "$w/rel/$name.tar.gz"
 rm -f "$f"
 if out="$(sh "$w/install.sh" --extension-id $id 2>&1)"; then fail "a tampered archive installed"; fi
 echo "$out" | grep -q 'sha256 mismatch' || fail "no mismatch message: $out"
-[ -z "$(find "$HOME" -name com.parawanderer.window_ml_host.json)" ] || fail "manifest written after a mismatch"
+[ -z "$(find "$HOME" -name dev.wander.window_ml_host.json)" ] || fail "manifest written after a mismatch"
 
 for bad in "" "short" "ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP" "abcdefghijklmnopabcdefghijklmnopq" "../../x"; do
     if sh "$w/install.sh" --extension-id "$bad" >/dev/null 2>&1; then fail "accepted id '$bad'"; fi

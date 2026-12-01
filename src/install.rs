@@ -5,7 +5,50 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
 /// The native messaging host name the extension connects to (`chrome.runtime.connectNative`).
-pub const HOST_NAME: &str = "com.parawanderer.window_ml_host";
+pub const HOST_NAME: &str = "dev.wander.window_ml_host";
+
+/// The name the host was registered under before 0.12: `install` and `uninstall` remove a manifest left under it, when
+/// it is one this installer wrote ([`is_ours`]).
+pub const OLD_HOST_NAME: &str = "com.parawanderer.window_ml_host";
+
+/// The largest file [`is_ours`] reads: a manifest is a few hundred bytes.
+const OLD_MANIFEST_MAX: u64 = 64 * 1024;
+
+/// Whether `file` is a host manifest this installer wrote under [`OLD_HOST_NAME`]: a regular file (a symlink is not
+/// followed) of at most [`OLD_MANIFEST_MAX`] bytes, a JSON object whose `name` is the old name and whose `path` names a
+/// `wmlhost` binary. Anything else under that name is someone else's and is left alone.
+pub fn is_ours(file: &Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(file) else { return false };
+    if !md.is_file() || md.len() > OLD_MANIFEST_MAX {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    v["name"] == OLD_HOST_NAME
+        && v["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).is_absolute() && Path::new(p).file_name() == Some("wmlhost".as_ref()))
+}
+
+/// Removes the manifest left under [`OLD_HOST_NAME`] in `dir` when it is ours ([`is_ours`]), and says what it did: a
+/// file under that name that is not ours is named as left alone. Nothing there, nothing said.
+fn remove_old(dir: &Path, dry_run: bool, lines: &mut Vec<String>) -> Result<(), String> {
+    let old = dir.join(format!("{OLD_HOST_NAME}.json"));
+    if std::fs::symlink_metadata(&old).is_err() {
+        return Ok(());
+    }
+    if !is_ours(&old) {
+        lines.push(format!("left {}: not a manifest this installer wrote", old.display()));
+        return Ok(());
+    }
+    if dry_run {
+        lines.push(format!("would remove the old {}", old.display()));
+        return Ok(());
+    }
+    std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    lines.push(format!("removed the old {}", old.display()));
+    Ok(())
+}
 
 /// A browser whose per-user NativeMessagingHosts directory the installer knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +188,7 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                 if dry_run {
                     lines.push(format!("would write {}", file.display()));
                     lines.push(json.clone());
+                    remove_old(&dir, true, &mut lines)?;
                     continue;
                 }
                 std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -156,20 +200,22 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                         .map_err(|e| format!("{}: {e}", file.display()))?;
                 }
                 lines.push(format!("wrote {}", file.display()));
+                remove_old(&dir, false, &mut lines)?;
             }
         }
         Cmd::Uninstall { browser, dry_run } => {
             for b in expand(&browser) {
-                let file = manifest_dir(b, home).join(format!("{HOST_NAME}.json"));
-                if !file.exists() {
-                    continue;
+                let dir = manifest_dir(b, home);
+                let file = dir.join(format!("{HOST_NAME}.json"));
+                if file.exists() {
+                    if dry_run {
+                        lines.push(format!("would remove {}", file.display()));
+                    } else {
+                        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                        lines.push(format!("removed {}", file.display()));
+                    }
                 }
-                if dry_run {
-                    lines.push(format!("would remove {}", file.display()));
-                    continue;
-                }
-                std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-                lines.push(format!("removed {}", file.display()));
+                remove_old(&dir, dry_run, &mut lines)?;
             }
         }
     }
@@ -314,6 +360,116 @@ mod tests {
         assert!(lines.iter().all(|l| l.starts_with("removed ")));
         assert!(!file_for(Browser::Chrome, tmp.path()).exists());
         assert_eq!(run(&sv(&["uninstall", "--browser", "all"]), tmp.path()).unwrap(), Vec::<String>::new());
+    }
+
+    /// A manifest the installer before 0.12 wrote, under the old name, in `b`'s folder.
+    fn write_old(b: Browser, home: &Path, path: &str) -> PathBuf {
+        let dir = manifest_dir(b, home);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(format!("{OLD_HOST_NAME}.json"));
+        let j = manifest_json(Path::new(path), ID).unwrap().replace(HOST_NAME, OLD_HOST_NAME);
+        std::fs::write(&f, j).unwrap();
+        f
+    }
+
+    fn install_chrome(home: &Path) -> Vec<String> {
+        run(&sv(&["install", "--extension-id", ID, "--binary", "/abs/wmlhost"]), home).unwrap()
+    }
+
+    // --- the rename from the old host name (upgrade) ---
+    #[test]
+    fn install_over_an_old_install_removes_the_old_manifest_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        let lines = install_chrome(tmp.path());
+        assert!(!old.exists(), "the old manifest is still there: {lines:?}");
+        assert!(file_for(Browser::Chrome, tmp.path()).exists());
+        assert!(lines.contains(&format!("removed the old {}", old.display())), "{lines:?}");
+        // A second install finds nothing to remove and says nothing about it.
+        assert_eq!(install_chrome(tmp.path()).len(), 1);
+    }
+
+    #[test]
+    fn install_dry_run_names_the_old_manifest_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        let lines =
+            run(&sv(&["install", "--extension-id", ID, "--binary", "/abs/wmlhost", "--dry-run"]), tmp.path()).unwrap();
+        assert!(old.exists());
+        assert!(lines.contains(&format!("would remove the old {}", old.display())), "{lines:?}");
+    }
+
+    #[test]
+    fn install_touches_the_old_name_only_in_the_browsers_it_writes_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brave = write_old(Browser::Brave, tmp.path(), "/old/bin/wmlhost");
+        install_chrome(tmp.path());
+        assert!(brave.exists(), "a browser not asked for was changed");
+    }
+
+    #[test]
+    fn uninstall_removes_both_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_chrome(tmp.path());
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(!old.exists() && !file_for(Browser::Chrome, tmp.path()).exists(), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // Only the old one left: uninstall still removes it.
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(!old.exists());
+    }
+
+    // --- the old name: what is not ours is left alone (adversarial) ---
+    #[test]
+    fn a_file_under_the_old_name_that_is_not_ours_is_left_alone_and_named() {
+        let not_ours = [
+            // another program's manifest that took the name
+            r#"{"name":"com.parawanderer.window_ml_host","path":"/usr/bin/other","type":"stdio"}"#.to_string(),
+            // a path that only ends like ours
+            r#"{"name":"com.parawanderer.window_ml_host","path":"/usr/bin/notwmlhost","type":"stdio"}"#.to_string(),
+            // a relative path
+            r#"{"name":"com.parawanderer.window_ml_host","path":"wmlhost","type":"stdio"}"#.to_string(),
+            // our binary, another host name
+            r#"{"name":"com.example.other","path":"/abs/wmlhost","type":"stdio"}"#.to_string(),
+            "not json".to_string(),
+            format!(r#"{{"name":"{OLD_HOST_NAME}","path":"/abs/wmlhost","pad":"{}"}}"#, "x".repeat(70_000)),
+        ];
+        for body in not_ours {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = manifest_dir(Browser::Chrome, tmp.path());
+            std::fs::create_dir_all(&dir).unwrap();
+            let old = dir.join(format!("{OLD_HOST_NAME}.json"));
+            std::fs::write(&old, &body).unwrap();
+            for args in [sv(&["install", "--extension-id", ID, "--binary", "/abs/wmlhost"]), sv(&["uninstall"])] {
+                let lines = run(&args, tmp.path()).unwrap();
+                assert_eq!(std::fs::read_to_string(&old).unwrap(), body, "changed by {args:?}");
+                assert!(lines.iter().any(|l| l.starts_with(&format!("left {}", old.display()))), "{lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_symlink_under_the_old_name_is_left_alone_and_its_target_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The link points at a manifest that would pass as ours: the link itself is not a file we wrote.
+        let elsewhere = tmp.path().join("elsewhere.json");
+        let j = manifest_json(Path::new("/abs/wmlhost"), ID).unwrap().replace(HOST_NAME, OLD_HOST_NAME);
+        std::fs::write(&elsewhere, &j).unwrap();
+        let dir = manifest_dir(Browser::Chrome, tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join(format!("{OLD_HOST_NAME}.json"));
+        std::os::unix::fs::symlink(&elsewhere, &old).unwrap();
+        for args in [sv(&["install", "--extension-id", ID, "--binary", "/abs/wmlhost"]), sv(&["uninstall"])] {
+            run(&args, tmp.path()).unwrap();
+            assert!(std::fs::symlink_metadata(&old).unwrap().file_type().is_symlink(), "the link went: {args:?}");
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), j, "the target changed: {args:?}");
+        }
+        // A dangling link is left alone too.
+        std::fs::remove_file(&elsewhere).unwrap();
+        run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(std::fs::symlink_metadata(&old).is_ok());
     }
 
     #[test]

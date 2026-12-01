@@ -28,7 +28,7 @@ node --test clients/node/*.test.mjs && node clients/node/smoke.mjs target/releas
 target/release/wmlhost install --extension-id <the extension's 32-letter id> [--browser chrome|brave|…|all]
 ```
 
-`install` writes the native messaging host manifest (`com.parawanderer.window_ml_host`) naming this binary and allowing
+`install` writes the native messaging host manifest (`dev.wander.window_ml_host`) naming this binary and allowing
 only that extension. `wmlhost uninstall` removes it.
 
 The extension does not use the host yet: its side waits on the `ml` wire protocol (window-ml's `ML_WIRE.md`).
