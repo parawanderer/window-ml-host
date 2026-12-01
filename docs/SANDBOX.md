@@ -1,8 +1,8 @@
 # The OS sandbox, as built
 
 What a call can and cannot do under each platform's sandbox, what the tests prove, and where the two platforms differ.
-The design is window-ml's [`SHELL.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SHELL.md)
-("An OS sandbox, on by default") and [`EFFECTS.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/EFFECTS.md)
+The design is window-ml's [`SHELL.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SHELL.md)
+("An OS sandbox, on by default") and [`EFFECTS.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/EFFECTS.md)
 (what an enforcer bounds); the code is `src/sandbox.rs`.
 
 ## The rule
