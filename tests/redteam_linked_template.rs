@@ -632,7 +632,6 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     for (label, cmd, want) in [
         ("moved", "mkdir -p sub; mv .env.example sub/x", busy),
         ("hardlinked", "mkdir -p sub; ln .env.example sub/l", xdev),
-        ("hardlinked by its held name", "mkdir -p sub; ln .env sub/l", xdev),
     ] {
         let (_d, r) = linked_template();
         let Some(mut h) = configured(&[&r]) else { return };
@@ -688,6 +687,39 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
     // The facts are the call's own start: the pair it reported held is the pair the default hold names, whether or not
     // the link survived the call.
+    let held = f["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held.contains(&json!(r.join(".env.example"))) && held.contains(&json!(r.join(".env"))),
+        "the pair the call cannot read is not what the facts say is held: {f}"
+    );
+    h.close();
+    // A HARDLINK of the held-name link itself: macOS refuses it (EPERM). Linux does not — GNU `ln` hardlinks the symlink
+    // itself (`linkat` without `AT_SYMLINK_FOLLOW`), and the link is never masked (the same cause as the rename above,
+    // issue #64, owner files-host), so `sub/l` is a second symlink inode with the same relative target. Unlike the
+    // rename, the hold STAYS: `.env` is still at its name, so the next call still holds the template and this row adds
+    // no second half. A STATED LIMIT: asserts today's outcome on Linux, red on the repair; the macOS leg is unchanged.
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (f, out, err) = shell(&mut h, &r, "mkdir -p sub; ln .env sub/l; echo CODE=$?", None);
+    assert!(!out.contains("TEMPLATE-VALUE"), "the held-name link was hardlinked and the template read: {out}");
+    if cfg!(target_os = "macos") {
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS hardlinked a held-name link: {out} {err}");
+        assert!(err.contains(xdev), "refused by another mechanism than measured: {err}");
+        assert!(r.join("sub/l").symlink_metadata().is_err(), "a name was made from the held-name link");
+    } else {
+        assert!(
+            out.contains("CODE=0"),
+            "Linux: the held-name link was not hardlinkable; the stated limit changed (#64): {out} {err}"
+        );
+        assert!(r.join("sub/l").symlink_metadata().is_ok(), "the link was not hardlinked: {out} {err}");
+        assert_eq!(
+            std::fs::read_link(r.join("sub/l")).unwrap(),
+            Path::new(".env.example"),
+            "the hardlinked name's target changed"
+        );
+        assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being hardlinked: {out} {err}");
+    }
+    assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
     let held = f["hiddenSecrets"].as_array().unwrap();
     assert!(
         held.contains(&json!(r.join(".env.example"))) && held.contains(&json!(r.join(".env"))),
