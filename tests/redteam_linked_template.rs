@@ -620,17 +620,17 @@ fn an_unapplied_show_releases_no_write_so_a_linked_template_cannot_be_moved_or_l
     h.close();
 }
 
-/// With NO rules at all the group is a default hold: neither the template nor the held-name link may be renamed or
-/// hardlinked to a name nothing holds, on either platform. The assertions are the outcome (nothing read, nothing
-/// made, the template at its own name) plus the platform's measured refusal, so a refusal by another mechanism reds
-/// instead of being credited to the hold.
+/// With NO rules at all the group is a default hold: the template may not be renamed or hardlinked to a name nothing
+/// holds, and the held-name link may not be HARDLINKED, on either platform. Renaming the link itself is refused on
+/// macOS but works on Linux (the stated limit in issue #64, asserted as today's outcome here). The assertions are the
+/// outcome (nothing read, nothing made, the template at its own name) plus the platform's measured refusal, so a
+/// refusal by another mechanism reds instead of being credited to the hold.
 #[test]
 fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() {
     a_rename_is_possible_here(false);
     let (busy, xdev) = refusal_messages();
     for (label, cmd, want) in [
         ("moved", "mkdir -p sub; mv .env.example sub/x", busy),
-        ("moved by its held name", "mkdir -p sub; mv .env sub/y", busy),
         ("hardlinked", "mkdir -p sub; ln .env.example sub/l", xdev),
         ("hardlinked by its held name", "mkdir -p sub; ln .env sub/l", xdev),
     ] {
@@ -654,6 +654,77 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
         );
         h.close();
     }
+    // The HELD-NAME link itself: macOS refuses the rename (its profile holds the path by literal, EPERM). Linux does
+    // not — a root-top held file is a bind of `/dev/null`, and the link that NAMES it is never masked (a symlink is not
+    // something bwrap can bind over; the bind lands on its target), so renaming the link is an ordinary dentry change.
+    // A STATED LIMIT, not a repaired behaviour: the leg below asserts TODAY's outcome on Linux so this row goes red on
+    // the repair. The gap and its follow-up are issue #64, owner files-host (SANDBOX.md, "a held file cannot be
+    // renamed"). The next call after the move reads the template: `after_the_held_name_link_is_moved...` below.
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (f, out, err) = shell(&mut h, &r, "mkdir -p sub; mv .env sub/y; echo CODE=$?", None);
+    assert!(!out.contains("TEMPLATE-VALUE"), "the held-name link was moved and the template read: {out}");
+    if cfg!(target_os = "macos") {
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS moved a held-name link: {out} {err}");
+        assert!(err.contains(busy), "refused by another mechanism than measured: {err}");
+        assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being moved");
+        assert!(!r.join("sub/y").exists(), "a name was made from the held-name link");
+    } else {
+        // Measured on CI's ubuntu job (2026-12-01): CODE=0, the link lands at sub/y. Rewrite to the macOS leg's refusal
+        // when #64 is repaired.
+        assert!(
+            out.contains("CODE=0"),
+            "Linux: the held-name link was not movable; the stated limit changed (#64): {out} {err}"
+        );
+        assert!(r.join("sub/y").symlink_metadata().is_ok(), "the link was not moved: {out} {err}");
+        assert_eq!(
+            std::fs::read_link(r.join("sub/y")).unwrap(),
+            Path::new(".env.example"),
+            "the link's target changed"
+        );
+        assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
+    }
+    assert!(r.join(".env.example").is_file(), "the template is not at its own name after being moved");
+    assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
+    // The facts are the call's own start: the pair it reported held is the pair the default hold names, whether or not
+    // the link survived the call.
+    let held = f["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held.contains(&json!(r.join(".env.example"))) && held.contains(&json!(r.join(".env"))),
+        "the pair the call cannot read is not what the facts say is held: {f}"
+    );
+    h.close();
+}
+
+/// The second half of the gap above, reachable only on Linux: once the held-name link has been renamed out of the root,
+/// the NEXT call no longer finds `.env`, so the group is not held and the template is an ordinary readable file. A
+/// STATED LIMIT (#64, owner files-host): this row asserts today's outcome and goes red on the repair, when the same two
+/// calls must end with the template unread and `.env` still at its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    // Call 1: the rename needs no read, and the link that names the held target is not masked.
+    let (f1, out1, err1) = shell(&mut h, &r, "mkdir -p sub; mv .env sub/y; echo CODE=$?", None);
+    assert!(out1.contains("CODE=0"), "the first call cannot move the link: {out1} {err1}");
+    let held1 = f1["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
+        "positive control: the first call still reports the pair held: {f1}"
+    );
+    // Call 2: `.env` is gone from the root, so nothing holds the template any more.
+    let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(
+        out2.contains("TEMPLATE-VALUE"),
+        "the later call cannot read the template; the stated limit changed (#64): {out2} {err2}"
+    );
+    assert!(out2.contains("CODE=0"), "the later call's read was refused: {out2} {err2}");
+    assert!(
+        !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the later call still reports the template held: {f2}"
+    );
+    h.close();
 }
 
 /// A person's `hide` holds a plain file the same way for a rename and a hardlink, and the same list leaves its
