@@ -4494,7 +4494,7 @@ fn tls_reaches_a_listed_host_through_the_proxy_and_an_unlisted_one_is_refused() 
     }
     let (_d, r) = root();
     let body = "echo \"proxy=$HTTPS_PROXY\"\n\
-                o=$(git ls-remote https://github.com/parawanderer/window-ml-host HEAD 2>&1); echo \"listed-rc=$?\"; \
+                o=$(git ls-remote https://github.com/wanderdev0/window-ml-host HEAD 2>&1); echo \"listed-rc=$?\"; \
                   echo \"listed-out=${o:0:200}\"\n\
                 o=$(git ls-remote https://example.com/x 2>&1); echo \"unlisted-rc=$?\"; echo \"unlisted-out=${o:0:200}\"";
     let (_b, bin) = fake_program("gh", body);

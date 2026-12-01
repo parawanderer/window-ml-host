@@ -130,7 +130,7 @@ jobs:
           bwrap --ro-bind / / --unshare-net --unshare-pid --dev /dev --proc /proc /bin/true
       - name: The unpacked binary passes the client's smoke test
         run: node clients/node/smoke.mjs "${{ runner.temp }}/${{ steps.pack.outputs.name }}/wmlhost"
-      # Provenance, not a gate: `gh attestation verify <archive> --repo parawanderer/window-ml-host` proves the archive
+      # Provenance, not a gate: `gh attestation verify <archive> --repo wanderdev0/window-ml-host` proves the archive
       # was built by this workflow at this tag. The gate is the sha256 window-ml pins.
       - uses: actions/attest-build-provenance@v4
         if: github.event_name != 'pull_request'
