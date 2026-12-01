@@ -660,30 +660,34 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     // something bwrap can bind over; the bind lands on its target), so renaming the link is an ordinary dentry change.
     // A STATED LIMIT, not a repaired behaviour: the leg below asserts TODAY's outcome on Linux so this row goes red on
     // the repair. The gap and its follow-up are issue #64, owner files-host (SANDBOX.md, "a held file cannot be
-    // renamed"). The next call after the move reads the template: `after_the_held_name_link_is_moved...` below.
+    // renamed"). The same call then READS the template through a name the move left in the root (`y`, whose relative
+    // target `.env.example` still resolves): the mask on the target is what it must answer to, not the held name. The
+    // next call after the move reads the template: `after_the_held_name_link_is_moved...` below.
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
-    let (f, out, err) = shell(&mut h, &r, "mkdir -p sub; mv .env sub/y; echo CODE=$?", None);
+    let (f, out, err) = shell(&mut h, &r, "mv .env y; echo CODE=$?; cat y .env.example; echo READ=$?", None);
     assert!(!out.contains("TEMPLATE-VALUE"), "the held-name link was moved and the template read: {out}");
     if cfg!(target_os = "macos") {
         assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS moved a held-name link: {out} {err}");
         assert!(err.contains(busy), "refused by another mechanism than measured: {err}");
         assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being moved");
-        assert!(!r.join("sub/y").exists(), "a name was made from the held-name link");
+        assert!(r.join("y").symlink_metadata().is_err(), "a name was made from the held-name link");
     } else {
-        // Measured on CI's ubuntu job (2026-12-01): CODE=0, the link lands at sub/y. Rewrite to the macOS leg's refusal
-        // when #64 is repaired.
+        // Measured on CI's ubuntu job (2026-12-01): CODE=0, the link lands at `y`. Rewrite to the macOS leg's refusal
+        // when #64 is repaired. The same call's read of the template (through `y` and `.env.example`, both rooted)
+        // answers to the mask on the target: nothing is printed and the read exits 0. If a leg ever shows the VALUE
+        // here, the limit line changes from "next call" to "this call" and this assert is the one that reds.
         assert!(
             out.contains("CODE=0"),
             "Linux: the held-name link was not movable; the stated limit changed (#64): {out} {err}"
         );
-        assert!(r.join("sub/y").symlink_metadata().is_ok(), "the link was not moved: {out} {err}");
-        assert_eq!(
-            std::fs::read_link(r.join("sub/y")).unwrap(),
-            Path::new(".env.example"),
-            "the link's target changed"
-        );
+        assert!(r.join("y").symlink_metadata().is_ok(), "the link was not moved: {out} {err}");
+        assert_eq!(std::fs::read_link(r.join("y")).unwrap(), Path::new(".env.example"), "the link's target changed");
         assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
+        assert!(
+            out.trim() == "CODE=0\nREAD=0",
+            "Linux: the same call's read of the held template was not the masked empty read measured: {out} {err}"
+        );
     }
     assert!(r.join(".env.example").is_file(), "the template is not at its own name after being moved");
     assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
@@ -697,29 +701,35 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     h.close();
     // A HARDLINK of the held-name link itself: macOS refuses it (EPERM). Linux does not — GNU `ln` hardlinks the symlink
     // itself (`linkat` without `AT_SYMLINK_FOLLOW`), and the link is never masked (the same cause as the rename above,
-    // issue #64, owner files-host), so `sub/l` is a second symlink inode with the same relative target. Unlike the
-    // rename, the hold STAYS: `.env` is still at its name, so the next call still holds the template and this row adds
-    // no second half. A STATED LIMIT: asserts today's outcome on Linux, red on the repair; the macOS leg is unchanged.
+    // issue #64, owner files-host), so `l`, made in the ROOT, is a second symlink inode with the same relative target,
+    // which resolves there. Unlike the rename, the hold STAYS: `.env` is still at its name, so the next call still holds
+    // the template and this row adds no second half. The same call then READS the template through `l` and
+    // `.env.example`, both rooted: the mask on the target must answer, not the held name. A STATED LIMIT: asserts
+    // today's outcome on Linux, red on the repair; the macOS leg is unchanged.
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
-    let (f, out, err) = shell(&mut h, &r, "mkdir -p sub; ln .env sub/l; echo CODE=$?", None);
+    let (f, out, err) = shell(&mut h, &r, "ln .env l; echo CODE=$?; cat l .env.example; echo READ=$?", None);
     assert!(!out.contains("TEMPLATE-VALUE"), "the held-name link was hardlinked and the template read: {out}");
     if cfg!(target_os = "macos") {
         assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS hardlinked a held-name link: {out} {err}");
         assert!(err.contains(xdev), "refused by another mechanism than measured: {err}");
-        assert!(r.join("sub/l").symlink_metadata().is_err(), "a name was made from the held-name link");
+        assert!(r.join("l").symlink_metadata().is_err(), "a name was made from the held-name link");
     } else {
         assert!(
             out.contains("CODE=0"),
             "Linux: the held-name link was not hardlinkable; the stated limit changed (#64): {out} {err}"
         );
-        assert!(r.join("sub/l").symlink_metadata().is_ok(), "the link was not hardlinked: {out} {err}");
+        assert!(r.join("l").symlink_metadata().is_ok(), "the link was not hardlinked: {out} {err}");
         assert_eq!(
-            std::fs::read_link(r.join("sub/l")).unwrap(),
+            std::fs::read_link(r.join("l")).unwrap(),
             Path::new(".env.example"),
             "the hardlinked name's target changed"
         );
         assert!(r.join(".env").symlink_metadata().is_ok(), "the held name is gone after being hardlinked: {out} {err}");
+        assert!(
+            out.trim() == "CODE=0\nREAD=0",
+            "Linux: the same call's read of the held template was not the masked empty read measured: {out} {err}"
+        );
     }
     assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
     let held = f["hiddenSecrets"].as_array().unwrap();
@@ -731,24 +741,30 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     // A REMOVAL of the held-name link (`rm .env`): the third dentry change, with the same split as the rename. macOS
     // refuses it — the link's `deny file-write*` literal covers unlink, EPERM "Operation not permitted" — and `.env`
     // stays a symlink to the template. Linux does not: the link is never masked (issue #64, owner files-host), so `.env`
-    // is gone and the template unchanged. A STATED LIMIT: the Linux leg asserts today's outcome and reds on the repair.
-    // The next call after the removal reads the template: `after_the_held_name_link_is_removed...` below.
+    // is gone and the template unchanged. The same call then READS the template by `.env.example` itself, which still
+    // resolves in the root: the mask on the target must answer, not the held name. A STATED LIMIT: the Linux leg asserts
+    // today's outcome and reds on the repair. The next call after the removal reads the template:
+    // `after_the_held_name_link_is_removed...` below.
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
-    let (f, out, err) = shell(&mut h, &r, "rm .env; echo CODE=$?", None);
+    let (f, out, err) = shell(&mut h, &r, "rm .env; echo CODE=$?; cat .env.example; echo READ=$?", None);
     assert!(!out.contains("TEMPLATE-VALUE"), "removing the held-name link printed the template: {out}");
     if cfg!(target_os = "macos") {
         assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS removed a held-name link: {out} {err}");
         assert!(err.contains(busy), "refused by another mechanism than measured: {err}");
         assert_eq!(std::fs::read_link(r.join(".env")).unwrap(), Path::new(".env.example"), "the held name changed");
     } else {
-        // To be measured by CI's ubuntu job (expected CODE=0, `.env` gone); rewrite to the macOS leg's refusal when
-        // #64 is repaired.
+        // Measured on CI's ubuntu job: CODE=0, `.env` gone; rewrite to the macOS leg's refusal when #64 is repaired.
+        // The same call's read of the template is the masked empty read, exit 0; a VALUE here would change the limit
+        // line from "next call" to "this call".
         assert!(
             out.contains("CODE=0"),
             "Linux: the held-name link was not removable; the stated limit changed (#64): {out} {err}"
         );
-        assert!(out.trim() == "CODE=0", "the removal printed more than its code: {out} {err}");
+        assert!(
+            out.trim() == "CODE=0\nREAD=0",
+            "the removal printed more than its code, or the same call read the held template: {out} {err}"
+        );
         assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
     }
     assert!(r.join(".env.example").is_file(), "the template is not at its own name after the removal");
@@ -770,9 +786,19 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
 fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
-    // Call 1: the rename needs no read, and the link that names the held target is not masked.
-    let (f1, out1, err1) = shell(&mut h, &r, "mkdir -p sub; mv .env sub/y; echo CODE=$?", None);
+    // Call 1: the rename needs no read, and the link that names the held target is not masked. The call then reads the
+    // template through `y` (the moved link, its relative target still rooted) and `.env.example` itself: nothing, while
+    // the mask is mounted for this call.
+    let (f1, out1, err1) = shell(&mut h, &r, "mv .env y; echo CODE=$?; cat y .env.example; echo READ=$?", None);
     assert!(out1.contains("CODE=0"), "the first call cannot move the link: {out1} {err1}");
+    assert!(
+        !out1.contains("TEMPLATE-VALUE"),
+        "the first call read the held template through a name in the root: {out1} {err1}"
+    );
+    assert!(
+        out1.contains("READ=0"),
+        "the first call's read of the held template failed differently than measured: {out1} {err1}"
+    );
     let held1 = f1["hiddenSecrets"].as_array().unwrap();
     assert!(
         held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
@@ -800,9 +826,18 @@ fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
 fn after_the_held_name_link_is_removed_a_later_call_reads_the_linked_template() {
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
-    // Call 1: the unlink is a dentry change on a link no mask lands on.
-    let (f1, out1, err1) = shell(&mut h, &r, "rm .env; echo CODE=$?", None);
+    // Call 1: the unlink is a dentry change on a link no mask lands on; the call then reads the template by its own
+    // name, which still resolves, and the mask on the target answers.
+    let (f1, out1, err1) = shell(&mut h, &r, "rm .env; echo CODE=$?; cat .env.example; echo READ=$?", None);
     assert!(out1.contains("CODE=0"), "the first call cannot remove the link: {out1} {err1}");
+    assert!(
+        !out1.contains("TEMPLATE-VALUE"),
+        "the first call read the held template through a name in the root: {out1} {err1}"
+    );
+    assert!(
+        out1.contains("READ=0"),
+        "the first call's read of the held template failed differently than measured: {out1} {err1}"
+    );
     let held1 = f1["hiddenSecrets"].as_array().unwrap();
     assert!(
         held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
