@@ -29,7 +29,9 @@
 //! THE WRITE SIDE (section 8): a rename needs no read, so an unapplied show must release no write. At 959035f it did:
 //! `mkdir -p sub; mv .env.example sub/x; cat sub/x` reads the template, because the rename defeats the READ deny, which
 //! is a path literal, while the show's `(allow file-write*)` was emitted whether or not the group released. A hardlink
-//! launder is the same shape (`ln .env.example sub/x`), and is pinned beside it. The rows also pin the shapes with NO
+//! launder is the same shape (`ln .env.example sub/x`), and is pinned beside it. A REMOVAL of the held-name link itself
+//! (`rm .env`) is the third dentry change, and today it is the same stated limit as the rename: refused on macOS,
+//! allowed on Linux, with the next call reading the template (#64, owner files-host). The rows also pin the shapes with NO
 //! rules at all and with a person's `hide` on a plain file, where the host must not launder either name. The default
 //! write scope is the one this is live under: `write: "roots"`'s name-immutable top level refuses a top-level rename
 //! whatever the show (SANDBOX.md), so that envelope cannot measure it.
@@ -621,9 +623,9 @@ fn an_unapplied_show_releases_no_write_so_a_linked_template_cannot_be_moved_or_l
 }
 
 /// With NO rules at all the group is a default hold: the template may not be renamed or hardlinked to a name nothing
-/// holds, and the held-name link may not be HARDLINKED, on either platform. Renaming the link itself is refused on
-/// macOS but works on Linux (the stated limit in issue #64, asserted as today's outcome here). The assertions are the
-/// outcome (nothing read, nothing made, the template at its own name) plus the platform's measured refusal, so a
+/// holds, and the held-name link may not be HARDLINKED, on either platform. Renaming or REMOVING the link itself is
+/// refused on macOS but works on Linux (the stated limit in issue #64, asserted as today's outcome here). The assertions
+/// are the outcome (nothing read, nothing made, the template at its own name) plus the platform's measured refusal, so a
 /// refusal by another mechanism reds instead of being credited to the hold.
 #[test]
 fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() {
@@ -726,6 +728,34 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
         "the pair the call cannot read is not what the facts say is held: {f}"
     );
     h.close();
+    // A REMOVAL of the held-name link (`rm .env`): the third dentry change, with the same split as the rename. macOS
+    // refuses it — the link's `deny file-write*` literal covers unlink, EPERM "Operation not permitted" — and `.env`
+    // stays a symlink to the template. Linux does not: the link is never masked (issue #64, owner files-host), so `.env`
+    // is gone and the template unchanged. A STATED LIMIT: the Linux leg asserts today's outcome and reds on the repair.
+    // The next call after the removal reads the template: `after_the_held_name_link_is_removed...` below.
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (f, out, err) = shell(&mut h, &r, "rm .env; echo CODE=$?", None);
+    assert!(!out.contains("TEMPLATE-VALUE"), "removing the held-name link printed the template: {out}");
+    if cfg!(target_os = "macos") {
+        assert!(out.contains("CODE=") && !out.contains("CODE=0"), "macOS removed a held-name link: {out} {err}");
+        assert!(err.contains(busy), "refused by another mechanism than measured: {err}");
+        assert_eq!(std::fs::read_link(r.join(".env")).unwrap(), Path::new(".env.example"), "the held name changed");
+    } else {
+        // To be measured by CI's ubuntu job (expected CODE=0, `.env` gone); rewrite to the macOS leg's refusal when
+        // #64 is repaired.
+        assert!(out.contains("CODE=0"), "Linux: the held-name link was not removable; the stated limit changed (#64): {out} {err}");
+        assert!(out.trim() == "CODE=0", "the removal printed more than its code: {out} {err}");
+        assert!(r.join(".env").symlink_metadata().is_err(), "the link is still at its held name: {out} {err}");
+    }
+    assert!(r.join(".env.example").is_file(), "the template is not at its own name after the removal");
+    assert_eq!(std::fs::read(r.join(".env.example")).unwrap(), b"TEMPLATE-VALUE\n", "the template changed");
+    let held = f["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held.contains(&json!(r.join(".env.example"))) && held.contains(&json!(r.join(".env"))),
+        "the pair the call cannot read is not what the facts say is held: {f}"
+    );
+    h.close();
 }
 
 /// The second half of the gap above, reachable only on Linux: once the held-name link has been renamed out of the root,
@@ -740,6 +770,36 @@ fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
     // Call 1: the rename needs no read, and the link that names the held target is not masked.
     let (f1, out1, err1) = shell(&mut h, &r, "mkdir -p sub; mv .env sub/y; echo CODE=$?", None);
     assert!(out1.contains("CODE=0"), "the first call cannot move the link: {out1} {err1}");
+    let held1 = f1["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
+        "positive control: the first call still reports the pair held: {f1}"
+    );
+    // Call 2: `.env` is gone from the root, so nothing holds the template any more.
+    let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(
+        out2.contains("TEMPLATE-VALUE"),
+        "the later call cannot read the template; the stated limit changed (#64): {out2} {err2}"
+    );
+    assert!(out2.contains("CODE=0"), "the later call's read was refused: {out2} {err2}");
+    assert!(
+        !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the later call still reports the template held: {f2}"
+    );
+    h.close();
+}
+
+/// The removal's second half, also Linux-only: once the held-name link is gone, the NEXT call finds no `.env`, so the
+/// template is an ordinary readable file. A STATED LIMIT (#64, owner files-host): asserts today's outcome and goes red
+/// on the repair, when the two calls must end with `.env` still at its name and the template unread.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_the_held_name_link_is_removed_a_later_call_reads_the_linked_template() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    // Call 1: the unlink is a dentry change on a link no mask lands on.
+    let (f1, out1, err1) = shell(&mut h, &r, "rm .env; echo CODE=$?", None);
+    assert!(out1.contains("CODE=0"), "the first call cannot remove the link: {out1} {err1}");
     let held1 = f1["hiddenSecrets"].as_array().unwrap();
     assert!(
         held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
