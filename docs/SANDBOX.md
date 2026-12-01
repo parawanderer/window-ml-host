@@ -349,8 +349,9 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   reaches it. A `show` does not release such a file in that session once no held name reaches it: a standing `show
   .env.example` would otherwise apply after the call removed `.env`, and the next call would read the template; the
   show is reported in `unappliedShows` with `heldEarlier`. Not covered: a session started after the change, a change
-  made by another session's call in the same root, a file whose inode changes (a copy, an editor's replace), and
-  anything below a root's top. macOS refuses the rename and the removal (the link's `deny file-write*` literal). The
+  made by another session's call in the same root, a file whose inode changes (a copy, an editor's replace), a file
+  the person released by showing both names before a call removed the link and then hid again by removing the shows
+  (it was forgotten when released, so it reads), and anything below a root's top. macOS refuses the rename and the removal (the link's `deny file-write*` literal). The
   rows are in tests/redteam_linked_template.rs
   (`a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold` and its neighbours).
 
