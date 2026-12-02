@@ -29,7 +29,8 @@ target/release/wmlhost install --extension-id <the extension's 32-letter id> [--
 ```
 
 `install` writes the native messaging host manifest (`dev.wander.window_ml_host`) naming this binary and allowing
-only that extension. `wmlhost uninstall` removes it.
+only that extension. `wmlhost uninstall` removes it. Both also remove a manifest this tool wrote under the old name
+(`com.parawanderer.window_ml_host`) and leave any other file under that name alone.
 
 The extension does not use the host yet: its side waits on the `ml` wire protocol (window-ml's `ML_WIRE.md`).
 
