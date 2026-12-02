@@ -362,12 +362,23 @@ mod tests {
         assert_eq!(run(&sv(&["uninstall", "--browser", "all"]), tmp.path()).unwrap(), Vec::<String>::new());
     }
 
-    /// A manifest the installer before 0.12 wrote, under the old name, in `b`'s folder.
+    /// A manifest the installer before 0.12 wrote, under the old name, in `b`'s folder: a literal of what main's
+    /// `manifest_json` wrote at the rename, so a later change to `manifest_json` does not move the fixture with it.
     fn write_old(b: Browser, home: &Path, path: &str) -> PathBuf {
         let dir = manifest_dir(b, home);
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join(format!("{OLD_HOST_NAME}.json"));
-        let j = manifest_json(Path::new(path), ID).unwrap().replace(HOST_NAME, OLD_HOST_NAME);
+        let j = format!(
+            r#"{{
+  "allowed_origins": [
+    "chrome-extension://{ID}/"
+  ],
+  "description": "window.ml process host",
+  "name": "com.parawanderer.window_ml_host",
+  "path": "{path}",
+  "type": "stdio"
+}}"#
+        );
         std::fs::write(&f, j).unwrap();
         f
     }
@@ -421,6 +432,18 @@ mod tests {
         assert!(!old.exists());
     }
 
+    #[test]
+    fn uninstall_dry_run_names_both_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_chrome(tmp.path());
+        let new = file_for(Browser::Chrome, tmp.path());
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        let lines = run(&sv(&["uninstall", "--dry-run"]), tmp.path()).unwrap();
+        assert!(old.exists() && new.exists(), "a dry run removed something: {lines:?}");
+        assert!(lines.contains(&format!("would remove {}", new.display())), "{lines:?}");
+        assert!(lines.contains(&format!("would remove the old {}", old.display())), "{lines:?}");
+    }
+
     // --- the old name: what is not ours is left alone (adversarial) ---
     #[test]
     fn a_file_under_the_old_name_that_is_not_ours_is_left_alone_and_named() {
@@ -461,14 +484,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let old = dir.join(format!("{OLD_HOST_NAME}.json"));
         std::os::unix::fs::symlink(&elsewhere, &old).unwrap();
+        let left = format!("left {}", old.display());
         for args in [sv(&["install", "--extension-id", ID, "--binary", "/abs/wmlhost"]), sv(&["uninstall"])] {
-            run(&args, tmp.path()).unwrap();
+            let lines = run(&args, tmp.path()).unwrap();
+            assert!(lines.iter().any(|l| l.starts_with(&left)), "the link is not named: {lines:?}");
             assert!(std::fs::symlink_metadata(&old).unwrap().file_type().is_symlink(), "the link went: {args:?}");
             assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), j, "the target changed: {args:?}");
         }
         // A dangling link is left alone too.
         std::fs::remove_file(&elsewhere).unwrap();
-        run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with(&left)), "the dangling link is not named: {lines:?}");
         assert!(std::fs::symlink_metadata(&old).is_ok());
     }
 
