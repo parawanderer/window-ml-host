@@ -179,6 +179,34 @@ struct State {
     warden: bool,
     /// The port has closed: the ledger now holds only the orphans, and a call that still starts is killed at once.
     closed: bool,
+    /// Each root-top file a call of this session started under held, by (device, inode), and not released since: held
+    /// in the later calls under whatever root-top name it has then (docs/SANDBOX.md, "Limits, said plainly"). Never
+    /// pruned but by a `show` that releases the file: a reused inode number over-holds until the session ends.
+    held_inodes: sandbox::Earlier,
+}
+
+/// What one call's sandbox means for the session's memory (`State::held_inodes`): the root-top files, by device and
+/// inode, it is held from, and those a `show` released for it.
+#[derive(Default)]
+struct Recall {
+    held: sandbox::Earlier,
+    shown: sandbox::Earlier,
+}
+
+/// A started call as `launch` hands it back: the process, the next stage's stdin when its stdout is piped on (or the
+/// error that stopped it being handed on), its `unappliedShows`, and its recall.
+type Launched = (runner::Running, Option<Result<Stdio, Fail>>, Value, Recall);
+
+/// Folds recalls into a session's memory, held winning: every file any of them held is remembered, and a file is
+/// forgotten only if one of them showed it and none held it.
+fn apply_recalls(memory: &mut sandbox::Earlier, recalls: &[Recall]) {
+    let held: sandbox::Earlier = recalls.iter().flat_map(|r| r.held.iter().copied()).collect();
+    for f in recalls.iter().flat_map(|r| &r.shown) {
+        if !held.contains(f) {
+            memory.remove(f);
+        }
+    }
+    memory.extend(held);
 }
 
 impl State {
@@ -295,6 +323,7 @@ where
             next_id: 1,
             warden: false,
             closed: false,
+            held_inodes: sandbox::Earlier::new(),
         }),
         tx,
         ledger,
@@ -753,16 +782,17 @@ impl Session {
             .flat_map(|p| ["path", "link"].map(|k| p[k].as_str().map(PathBuf::from)))
             .flatten()
             .collect();
+        let earlier = self.state.lock().unwrap().held_inodes.clone();
         let hides = if sandboxed && !hide_list.is_empty() {
             let strict = self.host.sandbox.kind == Some(sandbox::Kind::Bwrap);
-            sandbox::resolve_hides(hide_list, &config.roots, &named_secrets, strict)
+            sandbox::resolve_hides_with(hide_list, &config.roots, &named_secrets, strict, &earlier)
                 .map_err(|(_, m)| Fail("SandboxFailed", m))?
         } else {
-            sandbox::Hides::default()
+            sandbox::Hides { earlier, ..sandbox::Hides::default() }
         };
         let hidden_secrets: Vec<PathBuf> = if sandboxed {
             let unheld: Vec<PathBuf> = named_secrets.iter().chain(&hides.shown).cloned().collect();
-            let mut v = sandbox::root_top_secrets(&config.roots, &unheld);
+            let mut v = sandbox::root_top_secrets_with(&config.roots, &unheld, &hides.earlier);
             v.extend(hides.held.iter().cloned());
             v.sort();
             v.dedup();
@@ -950,7 +980,12 @@ impl Session {
         let mut out = Vec::new();
         // The files the sandbox holds at each root's top, a hardlink to a dotenv file among them: a name cannot show
         // that a template (or `notes.txt`) is one, so a path among these is secret whatever it is called.
-        let held = if list.is_empty() { vec![] } else { sandbox::root_top_secrets(roots, &[]) };
+        let held = if list.is_empty() {
+            vec![]
+        } else {
+            let earlier = self.state.lock().unwrap().held_inodes.clone();
+            sandbox::root_top_secrets_with(roots, &[], &earlier)
+        };
         for e in list {
             let i = e.get("arg").and_then(Value::as_u64).map(|i| i as usize);
             let Some(i) = i.filter(|i| (1..argv.len()).contains(i)) else {
@@ -1018,7 +1053,8 @@ impl Session {
         // The work tree before the program runs (H13), then the protected names: `done` reports what changed since.
         let snap = self.snapshot(&p).await;
         let protected = tripwire::snapshot(&p.config.roots);
-        let (running, _, unapplied) = self.launch(id, &p, Stdio::null(), false)?;
+        let (running, _, unapplied, recall) = self.launch(id, &p, Stdio::null(), false)?;
+        self.remember(&[recall]);
         let pid = running.pid;
         let (cancel, meter, lives) = self.register(id, pid, &p, &protected, false);
         self.send(json!({ "seq": seq, "value": { "id": id, "pid": pid, "unappliedShows": unapplied } }));
@@ -1059,14 +1095,26 @@ impl Session {
         let protected = tripwire::snapshot(&stages[0].config.roots);
         let mut started: Vec<runner::Running> = Vec::new();
         let mut unapplied: Vec<Value> = Vec::new();
+        // Every stage resolves its hides against the memory as it was before the pipe; the stages' recalls are applied
+        // together once all have started, so no stage's show undoes another's hold.
+        let mut recalls: Vec<Recall> = Vec::new();
         let mut failure = None;
         let mut stdin = Stdio::null();
         for (i, (id, p)) in ids.iter().zip(&stages).enumerate() {
             match self.launch(id, p, stdin, i + 1 < stages.len()) {
-                Ok((r, next, u)) => {
+                Ok((r, next, u, m)) => {
                     started.push(r);
                     unapplied.push(u);
-                    stdin = next.unwrap_or_else(Stdio::null);
+                    recalls.push(m);
+                    // A stage whose stdout could not be handed on has started all the same: it is ended below with
+                    // the others, and its recall counts.
+                    match next.transpose() {
+                        Ok(next) => stdin = next.unwrap_or_else(Stdio::null),
+                        Err(f) => {
+                            failure = Some(f);
+                            break;
+                        }
+                    }
                 }
                 Err(f) => {
                     failure = Some(f);
@@ -1074,6 +1122,8 @@ impl Session {
                 }
             }
         }
+        // The stages that started ran, even if a later one failed to: their recalls count.
+        self.remember(&recalls);
         if let Some(f) = failure {
             // The stages already started never get a `done`: end them, and drop their temp directories.
             for (r, id) in started.into_iter().zip(&ids) {
@@ -1099,17 +1149,36 @@ impl Session {
         Ok(())
     }
 
+    /// What one call's sandbox means for the session's memory: the root-top files it is held from, and those a `show`
+    /// released. A later call holds a remembered file under whatever root-top name it has then, so renaming or removing
+    /// the held-name link that reached it (which Linux cannot refuse) does not release it.
+    fn recall(plan: &Plan, hides: &sandbox::Hides) -> Recall {
+        use std::os::unix::fs::MetadataExt;
+        let unheld: Vec<PathBuf> = plan.allow_read.iter().chain(&hides.shown).cloned().collect();
+        let held = sandbox::root_top_groups_with(&plan.roots, &unheld, &hides.earlier)
+            .iter()
+            .flatten()
+            .filter_map(|m| std::fs::metadata(&m.path).ok())
+            .map(|md| (md.dev(), md.ino()))
+            .collect();
+        let shown =
+            hides.shown.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|md| (md.dev(), md.ino())).collect();
+        Recall { held, shown }
+    }
+
+    /// Applies the recalls of one call, or of every stage of a pipe at once, to the session's memory. Held wins: every
+    /// file any of them held is remembered, and a file is forgotten only if one of them showed it and none held it, so
+    /// a pipe's memory does not depend on the order of its stages.
+    fn remember(&self, recalls: &[Recall]) {
+        apply_recalls(&mut self.state.lock().unwrap().held_inodes, recalls);
+    }
+
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
     /// as its standard input. With `pipe_out` its stdout is handed back as the next stage's stdin instead of being
     /// held, and with it the shows the sandbox it started under did not apply (`unappliedShows`). On failure nothing
-    /// of it is left behind.
-    fn launch(
-        &self,
-        id: &str,
-        p: &Pending,
-        stdin: Stdio,
-        pipe_out: bool,
-    ) -> Result<(runner::Running, Option<Stdio>, Value), Fail> {
+    /// of it is left behind, except when its stdout cannot be handed on: the call has started by then, so it comes
+    /// back with the error in place of the stdin, for the pipe to end it and still count its recall.
+    fn launch(&self, id: &str, p: &Pending, stdin: Stdio, pipe_out: bool) -> Result<Launched, Fail> {
         // A pinned file that changed since its facts were read is a different program than the one judged.
         if let Some((path, _)) = p.pins.iter().find(|(path, h)| facts::file_sha256(path) != *h) {
             return fail("PinChanged", format!("{} changed after its facts were read", path.display()));
@@ -1177,6 +1246,7 @@ impl Session {
             call_proxy = Some(px);
         }
         let mut unapplied = p.hides.unapplied_json();
+        let mut recall = Recall::default();
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
             let exec = if env.program_only {
@@ -1226,14 +1296,23 @@ impl Session {
             }
             // Linux masks only what exists, so the hides are walked again now: a file made since the spawn is held
             // too, and only one the call itself makes is not (PROTOCOL.md, "The hide list").
+            // The session's memory as it is now: a call since the spawn may have held more.
+            let earlier = self.state.lock().unwrap().held_inodes.clone();
             let hides = if self.host.sandbox.kind == Some(sandbox::Kind::Bwrap) && !p.hides.list.is_empty() {
-                match sandbox::resolve_hides(p.hides.list.clone(), &p.config.roots, &p.named_secrets, true) {
+                match sandbox::resolve_hides_with(
+                    p.hides.list.clone(),
+                    &p.config.roots,
+                    &p.named_secrets,
+                    true,
+                    &earlier,
+                ) {
                     Ok(h) => h,
                     Err((_, m)) => return failed(Fail("SandboxFailed", m)),
                 }
             } else {
-                p.hides.clone()
+                sandbox::Hides { earlier, ..p.hides.clone() }
             };
+            recall = Self::recall(&plan, &hides);
             unapplied = hides.unapplied_json();
             let Some((prog, args)) =
                 sandbox::wrap_with(&self.host.sandbox, &plan, &hides, &p.program, &p.argv[1..], &p.cwd)
@@ -1256,18 +1335,8 @@ impl Session {
             Ok(r) => r,
             Err(e) => return failed(Fail(code, e.to_string())),
         };
-        let next = if pipe_out {
-            match running.take_stdout() {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    runner::kill_now(running.pid);
-                    return failed(Fail(code, format!("pipe: {e}")));
-                }
-            }
-        } else {
-            None
-        };
-        Ok((running, next, unapplied))
+        let next = pipe_out.then(|| running.take_stdout().map_err(|e| Fail(code, format!("pipe: {e}"))));
+        Ok((running, next, unapplied, recall))
     }
 
     /// Records a started call in the owner table (and its ledger), starts the warden with the first one, and returns the
@@ -2212,6 +2281,27 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    // --- the session's memory of held files: a pipe's stages fold in together, held winning ---
+
+    #[test]
+    fn a_pipe_keeps_a_file_one_stage_held_and_another_showed_whatever_the_order_of_its_stages() {
+        let file = (1u64, 7u64);
+        let other = (1u64, 9u64);
+        let plain = || Recall { held: [file].into(), shown: Default::default() };
+        let both_shown = || Recall { held: Default::default(), shown: [file, other].into() };
+        for order in [vec![plain(), both_shown()], vec![both_shown(), plain()]] {
+            let mut memory: sandbox::Earlier = [other].into();
+            apply_recalls(&mut memory, &order);
+            assert_eq!(memory, [file].into(), "held wins over a show; a show with no hold forgets");
+        }
+        // Alone, the show forgets what it released; alone, the hold records.
+        let mut memory: sandbox::Earlier = [file].into();
+        apply_recalls(&mut memory, &[both_shown()]);
+        assert!(memory.is_empty());
+        apply_recalls(&mut memory, &[plain()]);
+        assert_eq!(memory, [file].into());
+    }
+
     // --- register over the hub: refused before anything is looked at ---
 
     /// One call to a fresh session of `transport`, over an in-memory pipe; its answer.
@@ -2338,6 +2428,7 @@ mod tests {
             next_id: 1,
             warden: false,
             closed: false,
+            held_inodes: sandbox::Earlier::new(),
         };
         let mk = |id: &str| {
             let fd = put::open_parent(&real).unwrap();
