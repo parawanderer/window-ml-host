@@ -1072,12 +1072,22 @@ fn a_fresh_session_after_the_move_reads_the_template() {
 /// The stated limit the coordinator asked to pin (SANDBOX.md, "Limits, said plainly"): a person who SHOWS both names
 /// in the call that removes the link releases the file, and the release is the session's memory forgetting it — so the
 /// next call, with the shows gone, reads the template as an ordinary file. Both spellings of "both names" are measured.
+///
+/// Each iteration OPENS with a no-show call, so the template's inode is in the memory before the shows meet it: the
+/// row measures the FORGET (session.rs's prune), not the absence of a record. Delete that prune loop and the final
+/// read here is refused — which is what makes the limit a limit rather than a hole.
 #[cfg(target_os = "linux")]
 #[test]
 fn showing_both_names_in_the_call_that_removes_the_link_forgets_it_for_the_session() {
     for (label, both) in [("two shows", 0), ("a family show", 1)] {
         let (_d, r) = linked_template();
         let Some(mut h) = configured(&[&r]) else { return };
+        let (f0, out0, err0) = shell(&mut h, &r, "cat .env.example 2>/dev/null; echo CODE=$?", None);
+        assert!(out0.trim() == "CODE=1", "{label}: the opening no-show call read the template: {out0} {err0}");
+        assert!(
+            f0["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+            "{label}: the opening no-show call does not report the template held, so no inode was recorded: {f0}"
+        );
         let list = if both == 0 {
             json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))])
         } else {
@@ -1131,4 +1141,61 @@ fn removing_the_shows_while_the_link_exists_reholds_it_for_the_session() {
         "the read after the removal does not report the template: {f4}"
     );
     h.close();
+}
+
+/// One pipe of two stages, then a later call that moves the link and a further one that reads the template with no
+/// list. `first_both`/`second_both` decide which stage carries both shows (the other stage has no list). The stages
+/// read nothing, so the pipe's own answer is not what is measured: the memory it leaves and the read after it are.
+#[cfg(target_os = "linux")]
+fn pipe_then_move_then_read(first_both: bool, second_both: bool) -> Option<(PathBuf, Value, String, String)> {
+    let (_d, r) = linked_template();
+    let mut h = configured(&[&r])?;
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let spawn_stage = |h: &mut Host, shows: bool, tag: &str| {
+        let mut args = json!({ "argv": ["sh", "-c", format!("printf {tag}")], "cwd": r });
+        if shows {
+            args["hideList"] = both.clone();
+        }
+        h.ok("spawn", args)["id"].as_str().unwrap().to_string()
+    };
+    let a = spawn_stage(&mut h, first_both, "A");
+    let b = spawn_stage(&mut h, second_both, "B");
+    h.ok("pipe", json!({ "ids": [a.clone(), b.clone()] }));
+    h.done(&b);
+    h.done(&a);
+    // A later call moves the link (a dentry change Linux cannot refuse); a further one reads the template with no list.
+    let (_fm, outm, errm) = shell(&mut h, &r, "mv .env y; echo CODE=$?", None);
+    assert!(outm.contains("CODE=0"), "the link was not movable after the pipe: {outm} {errm}");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    h.close();
+    Some((r, f, out, err))
+}
+
+/// Pipe row (reviews-2, comment 7339920076): the stages fold into the session's memory together, HELD WINNING, whatever
+/// their order. Stage 1 shows both names and stage 2 shows none; a later call moves the link, and the read after it is
+/// refused. Before 5d4c495 this order held already, and the row pins it so the fold is measured in both directions.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_both_shown_then_no_shows_keeps_the_template_held() {
+    let Some((r, f, out, err)) = pipe_then_move_then_read(true, false) else { return };
+    assert!(out.trim() == "CODE=1", "the read after the pipe's move was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
+}
+
+/// The order that forgot before 5d4c495: stage 1 shows none and stage 2 shows both names. Held wins, so the move and
+/// the read after it are refused exactly as above — a later stage's `show` releases nothing another stage held.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_no_shows_then_both_shown_keeps_the_template_held() {
+    let Some((r, f, out, err)) = pipe_then_move_then_read(false, true) else { return };
+    assert!(out.trim() == "CODE=1", "the read after the pipe's move was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
 }
