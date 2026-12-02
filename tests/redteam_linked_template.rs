@@ -1186,6 +1186,89 @@ fn a_pipe_of_both_shown_then_no_shows_keeps_the_template_held() {
     );
 }
 
+/// Pipe row (files-host): the FIRST call of a session is a pipe whose LAST stage fails at launch. The stages before it
+/// started and ran — stage 1 shows both names, stage 2 moves the held-name link — so their recalls are the session's
+/// memory even though the pipe answers an error. Before 6bf91f1 the failure return skipped `remember`, so none of the
+/// pipe's stages was remembered and the later read answered the template.
+///
+/// The failing stage is made to fail only AFTER stage 2's `mv` has run: its launch re-hashes every pin in order, each
+/// at the 16 MiB pin cap, and only the LAST was changed after its facts were read, so `PinChanged` is answered after
+/// ~240 MiB of hashing — a window the `mv` wins on any schedule. `y` existing is the proof the move ran: when it does
+/// not, the row FAILS rather than passing on the held-name link the move would have removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_whose_last_stage_fails_at_launch_keeps_the_recalls_of_the_stages_that_ran() {
+    const PINS: usize = 16;
+    const PIN_BYTES: u64 = 16 << 20; // facts::MAX_PIN_BYTES: a larger file is not pinned at all
+    let (_d, r) = linked_template();
+    let pins: Vec<PathBuf> = (0..PINS)
+        .map(|i| {
+            let p = r.join(format!("pin{i}.bin"));
+            std::fs::File::create(&p).unwrap().set_len(PIN_BYTES).unwrap();
+            p
+        })
+        .collect();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let id = |h: &mut Host, args: Value| h.ok("spawn", args)["id"].as_str().unwrap().to_string();
+    // Stage 1 shows both names; stage 2 moves the held-name link; stage 3 is pinned on every file and will fail.
+    let a = id(&mut h, json!({ "argv": ["sh", "-c", "printf A"], "cwd": r, "hideList": both }));
+    let b = id(&mut h, json!({ "argv": ["sh", "-c", "mv .env y"], "cwd": r }));
+    let mut argv = vec![json!("sh"), json!("-c"), json!("printf C")];
+    let mut path_args = Vec::new();
+    for (i, p) in pins.iter().enumerate() {
+        argv.push(json!(p));
+        path_args.push(json!({ "arg": i + 3, "hash": true }));
+    }
+    let c = id(&mut h, json!({ "argv": argv, "cwd": r, "pathArgs": path_args }));
+    // The facts hashed every pin. Change the LAST one, which the check reaches only after hashing the rest.
+    std::fs::write(pins.last().unwrap(), b"changed after the facts").unwrap();
+    let (code, message) =
+        h.call("pipe", json!({ "ids": [a, b, c] })).expect_err("the pipe started a stage whose pin changed");
+    assert_eq!(code, "PinChanged", "the pipe did not answer the changed pin: {code}: {message}");
+    // ANTI-VACUITY: the move must have run before the failing stage answered. If it did not, the refusal below would
+    // be the held-name link still being there, and the row would measure nothing.
+    assert!(r.join("y").exists(), "stage 2's `mv .env y` did not run before the pipe failed: {code}: {message}");
+    assert!(!r.join(".env").exists(), "the held-name link is still there after stage 2: {code}: {message}");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(out.trim() == "CODE=1", "the read after the failed pipe was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the failed pipe does not report the template: {f}"
+    );
+    h.close();
+}
+
+/// Pipe row (files-host): held wins across the stages when the stage that MOVES the link is also the one that shows
+/// both names, and nothing outside the pipe re-holds the inode afterwards. Stage 1 holds it (no list); stage 2 shows
+/// both and renames the held-name link away; the read after the pipe is refused by the session's memory, and the
+/// template is listed. A per-stage fold would have let stage 2's show forget what stage 1 held, and the read would
+/// answer the template — the reason the stages' recalls are folded after the loop, not applied as each starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_no_shows_then_a_move_showing_both_keeps_the_template_held() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let id = |h: &mut Host, args: Value| h.ok("spawn", args)["id"].as_str().unwrap().to_string();
+    let a = id(&mut h, json!({ "argv": ["sh", "-c", "printf A"], "cwd": r }));
+    let b = id(&mut h, json!({ "argv": ["sh", "-c", "mv .env y"], "cwd": r, "hideList": both }));
+    h.ok("pipe", json!({ "ids": [a.clone(), b.clone()] }));
+    h.done(&b);
+    h.done(&a);
+    assert!(r.join("y").symlink_metadata().is_ok(), "stage 2 did not move the link");
+    assert!(r.join(".env").symlink_metadata().is_err(), "the held-name link is still there after stage 2");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(out.trim() == "CODE=1", "the read after the pipe was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
+    h.close();
+}
+
 /// The order that forgot before 5d4c495: stage 1 shows none and stage 2 shows both names. Held wins, so the move and
 /// the read after it are refused exactly as above — a later stage's `show` releases nothing another stage held.
 #[cfg(target_os = "linux")]
