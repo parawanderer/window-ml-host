@@ -628,7 +628,17 @@ fn is_dotenv_name(name: &str) -> bool {
 /// file it resolves to is held with it (Linux masks the target, since a bind lands there; a dangling link, or one to
 /// anything but a regular file, is neither). A hardlink deeper than a root's top is not seen (the gap).
 pub fn root_top_secrets(roots: &[PathBuf], allow_read: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = root_top_groups(roots, allow_read).into_iter().flatten().map(|m| m.path).collect();
+    root_top_secrets_with(roots, allow_read, &Earlier::new())
+}
+
+/// The files at a root's top that a session held in an earlier call, by (device, inode): [`Hides::earlier`].
+pub type Earlier = std::collections::BTreeSet<(u64, u64)>;
+
+/// [`root_top_secrets`], with a root-top file whose inode the session held earlier ([`Earlier`]) held whatever its name
+/// now: on Linux a call can rename or remove the held-name link that reached it (docs/SANDBOX.md).
+pub fn root_top_secrets_with(roots: &[PathBuf], allow_read: &[PathBuf], earlier: &Earlier) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> =
+        root_top_groups_with(roots, allow_read, earlier).into_iter().flatten().map(|m| m.path).collect();
     out.sort();
     out.dedup();
     out
@@ -641,12 +651,20 @@ pub struct Member {
     pub path: PathBuf,
     /// Whether the name itself is held (a dotenv or credential name), not only the file it reaches.
     pub held_name: bool,
+    /// Whether the session held this file in an earlier call ([`Earlier`]).
+    pub earlier: bool,
 }
 
 /// [`root_top_secrets`] by FILE: each group is every root-top name of one held file (a held-name symlink, its target,
 /// and the hardlinks sharing its inode), sorted. A `show` releases a group whole or not at all ([`resolve_hides`]): a
 /// template released while a held name still reaches it would be read through that name.
 pub fn root_top_groups(roots: &[PathBuf], allow_read: &[PathBuf]) -> Vec<Vec<Member>> {
+    root_top_groups_with(roots, allow_read, &Earlier::new())
+}
+
+/// [`root_top_groups`], with each root-top regular file whose inode is in `earlier` held under whatever name it has
+/// now, a member marked [`Member::earlier`].
+pub fn root_top_groups_with(roots: &[PathBuf], allow_read: &[PathBuf], earlier: &Earlier) -> Vec<Vec<Member>> {
     use std::os::unix::fs::MetadataExt;
     // A target inside a root is reported in that root's spelling (`/var` and not `/private/var` on macOS), so it is
     // one path with the root's other entries and with what the call names, whichever root the link is in.
@@ -674,18 +692,22 @@ pub fn root_top_groups(roots: &[PathBuf], allow_read: &[PathBuf]) -> Vec<Vec<Mem
                 // there reads the call's own state, and a mask of the host's path would fail the spawn.
                 let own = t.starts_with("/proc") || t.starts_with("/dev");
                 if tm.is_file() && !own && !allow_read.contains(&t) {
-                    named.push((Member { path, held_name: true }, tm.dev(), tm.ino()));
-                    named.push((Member { held_name: held_name(&t), path: t }, tm.dev(), tm.ino()));
+                    let was = earlier.contains(&(tm.dev(), tm.ino()));
+                    named.push((Member { path, held_name: true, earlier: was }, tm.dev(), tm.ino()));
+                    named.push((Member { held_name: held_name(&t), path: t, earlier: was }, tm.dev(), tm.ino()));
                 }
                 continue;
             }
             if !md.is_file() {
                 continue;
             }
-            if held_name(&path) {
-                named.push((Member { path, held_name: true }, md.dev(), md.ino()));
+            let was = earlier.contains(&(md.dev(), md.ino()));
+            if held_name(&path) || was {
+                // A file the session held earlier holds its inode under any name: the held-name link that reached it
+                // may have been renamed or removed since.
+                named.push((Member { held_name: held_name(&path), path, earlier: was }, md.dev(), md.ino()));
             } else if md.nlink() > 1 {
-                linked.push((Member { path, held_name: false }, md.dev(), md.ino()));
+                linked.push((Member { path, held_name: false, earlier: false }, md.dev(), md.ino()));
             }
         }
     }
@@ -730,6 +752,8 @@ pub struct Hides {
     /// The shows that decide a member of a group the list does not release: what the call's answers report as
     /// `unappliedShows`, since the file stays held.
     pub unapplied: Vec<Unapplied>,
+    /// The root-top files the session held in its earlier calls ([`Earlier`]): held in this one too.
+    pub earlier: Earlier,
 }
 
 /// A `show` that decided a member of a held group but could not release it (PROTOCOL.md, "The hide list").
@@ -741,6 +765,8 @@ pub struct Unapplied {
     pub link: PathBuf,
     /// That `hide`'s id; `None` for a held name's default hold.
     pub held_by: Option<String>,
+    /// The member holds the file because the session held it in an earlier call and no held name reaches it now.
+    pub held_earlier: bool,
 }
 
 impl Hides {
@@ -752,6 +778,9 @@ impl Hides {
                 let mut v = serde_json::json!({ "id": u.id, "link": u.link });
                 if let Some(h) = &u.held_by {
                     v["heldBy"] = serde_json::json!(h);
+                }
+                if u.held_earlier {
+                    v["heldEarlier"] = serde_json::json!(true);
                 }
                 v
             })
@@ -770,7 +799,20 @@ pub fn resolve_hides(
     named: &[PathBuf],
     strict: bool,
 ) -> Result<Hides, (String, String)> {
-    let mut h = Hides::default();
+    resolve_hides_with(list, roots, named, strict, &Earlier::new())
+}
+
+/// [`resolve_hides`] in a session that held `earlier` in its earlier calls. A group no held name reaches, whose file the
+/// session held earlier, is not released by any `show`: the call that removed or renamed the link would otherwise have
+/// widened the next call's access. Each such `show` is reported with `heldEarlier`.
+pub fn resolve_hides_with(
+    list: Vec<Entry>,
+    roots: &[PathBuf],
+    named: &[PathBuf],
+    strict: bool,
+    earlier: &Earlier,
+) -> Result<Hides, (String, String)> {
+    let mut h = Hides { earlier: earlier.clone(), ..Hides::default() };
     for e in list.iter().filter(|e| e.effect == Effect::Hide) {
         let (found, stopped) = hide_list::walk(&e.pattern, HIDE_MATCHES_MAX + 1, HIDE_WALK_CAP);
         for m in found {
@@ -816,7 +858,7 @@ pub fn resolve_hides(
     // A group is released only when every held member (a held name, or one a `hide` decides) is decided `show`; the
     // other members go with them. Otherwise each `show` that decided a member is reported against each member still
     // holding the file, and the group stays held.
-    for g in root_top_groups(roots, named) {
+    for g in root_top_groups_with(roots, named, earlier) {
         let decided: Vec<Option<&Entry>> =
             g.iter().map(|m| hide_list::decide(&list, &m.path.to_string_lossy())).collect();
         let shows: Vec<&str> =
@@ -824,22 +866,30 @@ pub fn resolve_hides(
         if shows.is_empty() {
             continue;
         }
-        let holding: Vec<(&Member, Option<&Entry>)> = g
+        // No held name reaches the file, yet the session held it earlier: its link was renamed or removed.
+        let unreached = !g.iter().any(|m| m.held_name);
+        let holding: Vec<(&Member, Option<&Entry>, bool)> = g
             .iter()
             .zip(&decided)
-            .filter(|(m, d)| match d {
-                Some(e) => e.effect == Effect::Hide,
-                None => m.held_name,
+            .filter_map(|(m, d)| {
+                let hide = d.filter(|e| e.effect == Effect::Hide);
+                let by_earlier = hide.is_none() && unreached && m.earlier;
+                let holds = hide.is_some() || by_earlier || (d.is_none() && m.held_name);
+                holds.then_some((m, hide, by_earlier))
             })
-            .map(|(m, d)| (m, *d))
             .collect();
         if holding.is_empty() {
             h.shown.extend(g.into_iter().map(|m| m.path));
             continue;
         }
         for id in shows {
-            for (m, d) in &holding {
-                let u = Unapplied { id: id.to_string(), link: m.path.clone(), held_by: d.map(|e| e.id.clone()) };
+            for (m, d, by_earlier) in &holding {
+                let u = Unapplied {
+                    id: id.to_string(),
+                    link: m.path.clone(),
+                    held_by: d.map(|e| e.id.clone()),
+                    held_earlier: *by_earlier,
+                };
                 if !h.unapplied.contains(&u) {
                     h.unapplied.push(u);
                 }
@@ -927,7 +977,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     let mut held: Vec<String> = plan.hidden.iter().map(|h| format!("(subpath {})", lit(h))).collect();
     // A root's top hardlink to a dotenv file, by inode: no name rule sees it.
     let unheld: Vec<PathBuf> = plan.allow_read.iter().chain(&hides.shown).cloned().collect();
-    held.extend(root_top_secrets(&plan.roots, &unheld).iter().map(|h| format!("(literal {})", lit(h))));
+    held.extend(
+        root_top_secrets_with(&plan.roots, &unheld, &hides.earlier).iter().map(|h| format!("(literal {})", lit(h))),
+    );
     let mut deny_read = dirs.clone();
     deny_read.extend(DENY_READ_FILES.iter().map(|f| re(&format!("/{}$", ci(f)))));
     deny_read.extend(DENY_READ_PREFIXES.iter().map(|f| re(&format!("/{}[^/]*$", ci(f)))));
@@ -983,7 +1035,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         names.join(" "),
         templates.join(" ")
     )];
-    held_write.extend(root_top_secrets(&plan.roots, &[]).iter().map(|h| format!("(literal {})", lit(h))));
+    held_write.extend(
+        root_top_secrets_with(&plan.roots, &[], &hides.earlier).iter().map(|h| format!("(literal {})", lit(h))),
+    );
     p.push(format!("(deny file-write* {})", held_write.join(" ")));
     if !hides.list.is_empty() {
         let roots: Vec<String> = plan.roots.iter().map(|r| format!("(subpath {})", lit(r))).collect();
@@ -1005,8 +1059,10 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         p.push(format!("(deny file-write* {})", deny_write.join(" ")));
         // A `show` whose group stays held releases no write either: a rename needs no read, so moving a linked
         // template to a plain name would let the next command read it.
-        let unshown: Vec<String> =
-            root_top_secrets(&plan.roots, &hides.shown).iter().map(|h| format!("(literal {})", lit(h))).collect();
+        let unshown: Vec<String> = root_top_secrets_with(&plan.roots, &hides.shown, &hides.earlier)
+            .iter()
+            .map(|h| format!("(literal {})", lit(h)))
+            .collect();
         if !unshown.is_empty() {
             p.push(format!("(deny file-write* {})", unshown.join(" ")));
         }
@@ -1092,7 +1148,7 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     // A `show` releases a default hold at a root's top as naming does, but is not a naming: it is neither masked nor
     // bound back.
     let unheld: Vec<PathBuf> = plan.allow_read.iter().chain(&hides.shown).cloned().collect();
-    masks.extend(root_top_secrets(&plan.roots, &unheld));
+    masks.extend(root_top_secrets_with(&plan.roots, &unheld, &hides.earlier));
     // Naming a path re-allows its READ, and only its own: a mask over a directory stays when a call names a file
     // under it, and a named path is never masked itself.
     for m in masks.iter().filter(|m| !plan.allow_read.contains(m)) {
@@ -1121,7 +1177,9 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
         .filter(|n| masks.iter().any(|m| n.starts_with(m)) || hide_masks.iter().any(|m| n.starts_with(m)))
         .cloned()
         .collect();
-    opened.extend(root_top_secrets(&plan.roots, &hides.shown).into_iter().filter(|p| !masks.contains(p)));
+    opened.extend(
+        root_top_secrets_with(&plan.roots, &hides.shown, &hides.earlier).into_iter().filter(|p| !masks.contains(p)),
+    );
     opened.sort();
     opened.dedup();
     for n in opened {
@@ -1312,7 +1370,7 @@ mod tests {
         symlink(".env.example", r.join(".env")).unwrap();
         std::fs::write(r.join(".netrc"), "N").unwrap();
         std::fs::hard_link(r.join(".netrc"), r.join("notes.txt")).unwrap();
-        let m = |p: &str, held_name: bool| Member { path: r.join(p), held_name };
+        let m = |p: &str, held_name: bool| Member { path: r.join(p), held_name, earlier: false };
         let roots = std::slice::from_ref(&r);
         let mut got = root_top_groups(roots, &[]);
         got.sort_by(|a, b| a[0].path.cmp(&b[0].path));
@@ -1336,6 +1394,7 @@ mod tests {
             id: id.into(),
             link: link.to_path_buf(),
             held_by: by.map(String::from),
+            held_earlier: false,
         };
         let p = |x: &Path| x.to_string_lossy().into_owned();
         // The held name shown: both names released, nothing reported.
@@ -1358,6 +1417,57 @@ mod tests {
             j.unapplied_json(),
             serde_json::json!([{ "id": "s1", "link": env }, { "id": "s2", "link": tpl, "heldBy": "h1" }])
         );
+    }
+
+    #[test]
+    fn a_file_the_session_held_earlier_stays_held_under_any_root_top_name_and_no_show_releases_it_alone() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        std::fs::write(r.join(".env.example"), "T").unwrap();
+        symlink(".env.example", r.join(".env")).unwrap();
+        let (env, tpl) = (r.join(".env"), r.join(".env.example"));
+        let roots = std::slice::from_ref(&r);
+        let md = std::fs::metadata(&tpl).unwrap();
+        let earlier: Earlier = [(md.dev(), md.ino())].into();
+        let p = |x: &Path| x.to_string_lossy().into_owned();
+        let show_tpl = || vec![entry("s1", Effect::Show, &p(&tpl))];
+        // While the held name reaches the template, the group rule is unchanged: reported against `.env` alone.
+        let h = resolve_hides_with(show_tpl(), roots, &[], true, &earlier).unwrap();
+        let un = Unapplied { id: "s1".into(), link: env.clone(), held_by: None, held_earlier: false };
+        assert_eq!((h.shown, h.unapplied), (vec![], vec![un]));
+        // ... and showing both names still releases both: a held NAME keeps today's show.
+        let both = vec![entry("s1", Effect::Show, &format!("{}/.env*", r.display()))];
+        let h = resolve_hides_with(both.clone(), roots, &[], true, &earlier).unwrap();
+        assert_eq!(h.shown, vec![env.clone(), tpl.clone()]);
+
+        // The link removed (`rm .env` succeeds on Linux): with no memory the template reads as an ordinary file.
+        std::fs::remove_file(&env).unwrap();
+        assert_eq!(root_top_secrets(roots, &[]), Vec::<PathBuf>::new(), "the gap the memory closes");
+        // Remembered, it is held, and a standing show of its name does not release it: reported as held earlier.
+        assert_eq!(root_top_secrets_with(roots, &[], &earlier), vec![tpl.clone()]);
+        let h = resolve_hides_with(show_tpl(), roots, &[], true, &earlier).unwrap();
+        let un = Unapplied { id: "s1".into(), link: tpl.clone(), held_by: None, held_earlier: true };
+        assert_eq!((h.shown.clone(), h.unapplied.clone()), (vec![], vec![un]));
+        assert_eq!(h.unapplied_json(), serde_json::json!([{ "id": "s1", "link": tpl, "heldEarlier": true }]));
+        let h = resolve_hides_with(both, roots, &[], true, &earlier).unwrap();
+        assert_eq!(h.shown, Vec::<PathBuf>::new(), "a show of `.env*` releases nothing held earlier");
+        // A call that names it is not held from it, as for any held file.
+        assert_eq!(root_top_secrets_with(roots, std::slice::from_ref(&tpl), &earlier), Vec::<PathBuf>::new());
+
+        // The link moved to another root-top name: the template is held, and the plain-name link is not a member.
+        symlink(".env.example", r.join("y")).unwrap();
+        assert_eq!(root_top_secrets_with(roots, &[], &earlier), vec![tpl.clone()]);
+        // A hardlink of the template under a plain name joins the remembered file's group.
+        std::fs::hard_link(&tpl, r.join("copy")).unwrap();
+        assert_eq!(root_top_secrets_with(roots, &[], &earlier), vec![tpl.clone(), r.join("copy")]);
+        // Both bound by the sandbox: Linux masks the file, macOS denies its literal.
+        let hides = Hides { earlier: earlier.clone(), ..Hides::default() };
+        let pl = Plan { roots: vec![r.clone()], ..plan() };
+        let args: Vec<String> =
+            bwrap_args_with(&pl, &r, &hides).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| *a == p(&tpl)), "Linux masks the remembered template: {args:?}");
+        assert!(seatbelt_profile_with(&pl, &hides).contains(&lit(&tpl)), "macOS denies the remembered template");
     }
 
     #[test]

@@ -30,11 +30,19 @@
 //! `mkdir -p sub; mv .env.example sub/x; cat sub/x` reads the template, because the rename defeats the READ deny, which
 //! is a path literal, while the show's `(allow file-write*)` was emitted whether or not the group released. A hardlink
 //! launder is the same shape (`ln .env.example sub/x`), and is pinned beside it. A REMOVAL of the held-name link itself
-//! (`rm .env`) is the third dentry change, and today it is the same stated limit as the rename: refused on macOS,
-//! allowed on Linux, with the next call reading the template (#64, owner files-host). The rows also pin the shapes with NO
+//! (`rm .env`) is the third dentry change: refused on macOS, allowed on Linux (the link is never masked, #64), with the
+//! same call's read refused through every rooted name. The rows also pin the shapes with NO
 //! rules at all and with a person's `hide` on a plain file, where the host must not launder either name. The default
 //! write scope is the one this is live under: `write: "roots"`'s name-immutable top level refuses a top-level rename
 //! whatever the show (SANDBOX.md), so that envelope cannot measure it.
+//!
+//! THE SESSION'S MEMORY (section 9, the #64 repair): a root-top file a call of this session held stays held in the
+//! later calls under whatever root-top name it has then, by device and inode, and no `show` releases it once no held
+//! name reaches it — the show is reported `{ id, link, heldEarlier: true }` (PROTOCOL.md, "A file held earlier in the
+//! session stays held"). So the two later-call rows that used to assert the template read now assert the refusal, and
+//! the rows that still READ are the named limits: a FRESH session on the same root, and a person who releases the file
+//! (shows both names) in the call that removes the link, which is when the session forgets it. A hardlink of the held
+//! NAME leaves `.env` where it is, so that shape is answered by the group rule, not by the memory.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
@@ -662,7 +670,8 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     // the repair. The gap and its follow-up are issue #64, owner files-host (SANDBOX.md, "a held file cannot be
     // renamed"). The same call then READS the template through a name the move left in the root (`y`, whose relative
     // target `.env.example` still resolves): the mask on the target is what it must answer to, not the held name. The
-    // next call after the move reads the template: `after_the_held_name_link_is_moved...` below.
+    // next call after the move is still held — by the session's memory of the inode, not a name — and is refused:
+    // `after_the_held_name_link_is_moved...` below.
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
     let (f, out, err) = shell(&mut h, &r, "mv .env y; echo CODE=$?; cat y .env.example; echo READ=$?", None);
@@ -756,9 +765,8 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
     // refuses it — the link's `deny file-write*` literal covers unlink, EPERM "Operation not permitted" — and `.env`
     // stays a symlink to the template. Linux does not: the link is never masked (issue #64, owner files-host), so `.env`
     // is gone and the template unchanged. The same call then READS the template by `.env.example` itself, which still
-    // resolves in the root: the mask on the target must answer, not the held name. A STATED LIMIT: the Linux leg asserts
-    // today's outcome and reds on the repair. The next call after the removal reads the template:
-    // `after_the_held_name_link_is_removed...` below.
+    // resolves in the root: the mask on the target must answer, not the held name. The next call after the removal is
+    // still held by the session's memory of the inode and is refused: `after_the_held_name_link_is_removed...` below.
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
     let (f, out, err) = shell(&mut h, &r, "rm .env; echo CODE=$?; cat .env.example; echo READ=$?", None);
@@ -793,12 +801,12 @@ fn a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold() 
 }
 
 /// The second half of the gap above, reachable only on Linux: once the held-name link has been renamed out of the root,
-/// the NEXT call no longer finds `.env`, so the group is not held and the template is an ordinary readable file. A
-/// STATED LIMIT (#64, owner files-host): this row asserts today's outcome and goes red on the repair, when the same two
-/// calls must end with the template unread and `.env` still at its name.
+/// no held NAME reaches the template — but the session held the template's inode in the first call, so the NEXT call
+/// holds a root-top file with that inode under any name and refuses the read. This is the #64 repair's whole point: the
+/// link change succeeds, and the session is not widened by it.
 #[cfg(target_os = "linux")]
 #[test]
-fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
+fn after_the_held_name_link_is_moved_the_next_call_still_cannot_read_the_template() {
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
     // Call 1: the rename needs no read, and the link that names the held target is not masked. The call then reads the
@@ -826,26 +834,36 @@ fn after_the_held_name_link_is_moved_a_later_call_reads_the_linked_template() {
         held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
         "positive control: the first call still reports the pair held: {f1}"
     );
-    // Call 2: `.env` is gone from the root, so nothing holds the template any more.
+    // Call 2: `.env` is gone from the root, and the session's memory holds the template's inode, so the read is
+    // refused even though no held name reaches it. The facts name it held; no show was put, so nothing is unapplied.
     let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
     assert!(
-        out2.contains("TEMPLATE-VALUE"),
-        "the later call cannot read the template; the stated limit changed (#64): {out2} {err2}"
+        out2.trim() == "CODE=1",
+        "the later call's read of the template was not the refused read measured (CODE=1): {out2} {err2}"
     );
-    assert!(out2.contains("CODE=0"), "the later call's read was refused: {out2} {err2}");
     assert!(
-        !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
-        "the later call still reports the template held: {f2}"
+        err2.contains("Permission denied") && !err2.contains("TEMPLATE-VALUE"),
+        "the read was refused by another mechanism than measured, or printed the template: {err2}"
     );
+    let held2 = f2["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held2.contains(&json!(r.join(".env.example"))),
+        "the later call does not report the template it was held from: {f2}"
+    );
+    assert!(
+        !held2.contains(&json!(r.join(".env"))),
+        "a name no longer reaching the template is still reported held: {f2}"
+    );
+    assert_eq!(unapplied(&f2).len(), 0, "a call with no show reports an unapplied one: {f2}");
     h.close();
 }
 
-/// The removal's second half, also Linux-only: once the held-name link is gone, the NEXT call finds no `.env`, so the
-/// template is an ordinary readable file. A STATED LIMIT (#64, owner files-host): asserts today's outcome and goes red
-/// on the repair, when the two calls must end with `.env` still at its name and the template unread.
+/// The removal's second half, also Linux-only: once the held-name link is gone, no held name reaches the template, and
+/// the session's memory of its inode holds it in the NEXT call all the same. The removal succeeds on Linux; what the
+/// repair adds is that the session is not widened by it.
 #[cfg(target_os = "linux")]
 #[test]
-fn after_the_held_name_link_is_removed_a_later_call_reads_the_linked_template() {
+fn after_the_held_name_link_is_removed_the_next_call_still_cannot_read_the_template() {
     let (_d, r) = linked_template();
     let Some(mut h) = configured(&[&r]) else { return };
     // Call 1: the unlink is a dentry change on a link no mask lands on; the call then reads the template by its own
@@ -871,17 +889,27 @@ fn after_the_held_name_link_is_removed_a_later_call_reads_the_linked_template() 
         held1.contains(&json!(r.join(".env.example"))) && held1.contains(&json!(r.join(".env"))),
         "positive control: the first call still reports the pair held: {f1}"
     );
-    // Call 2: `.env` is gone from the root, so nothing holds the template any more.
+    // Call 2: `.env` is gone from the root, and the session's memory holds the template's inode, so the read is
+    // refused even though no held name reaches it. The facts name it held; no show was put, so nothing is unapplied.
     let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
     assert!(
-        out2.contains("TEMPLATE-VALUE"),
-        "the later call cannot read the template; the stated limit changed (#64): {out2} {err2}"
+        out2.trim() == "CODE=1",
+        "the later call's read of the template was not the refused read measured (CODE=1): {out2} {err2}"
     );
-    assert!(out2.contains("CODE=0"), "the later call's read was refused: {out2} {err2}");
     assert!(
-        !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
-        "the later call still reports the template held: {f2}"
+        err2.contains("Permission denied") && !err2.contains("TEMPLATE-VALUE"),
+        "the read was refused by another mechanism than measured, or printed the template: {err2}"
     );
+    let held2 = f2["hiddenSecrets"].as_array().unwrap();
+    assert!(
+        held2.contains(&json!(r.join(".env.example"))),
+        "the later call does not report the template it was held from: {f2}"
+    );
+    assert!(
+        !held2.contains(&json!(r.join(".env"))),
+        "a name no longer reaching the template is still reported held: {f2}"
+    );
+    assert_eq!(unapplied(&f2).len(), 0, "a call with no show reports an unapplied one: {f2}");
     h.close();
 }
 
@@ -913,4 +941,344 @@ fn a_call_cannot_move_or_link_a_file_the_person_hid() {
         );
         h.close();
     }
+}
+
+// --- 9. the session's memory: a link change does not release the file within the session ---
+
+/// The show side of the repair: a standing `show .env.example` is unapplied in the call that renames or removes the
+/// held name (the held name still reaches the template then), and stays unapplied after it, now reported `heldEarlier`
+/// against the template itself. The next call's read is refused either way — no show releases a file the session held
+/// earlier once no held name reaches it (PROTOCOL.md, "A file held earlier in the session stays held").
+#[cfg(target_os = "linux")]
+#[test]
+fn a_standing_show_does_not_release_a_template_the_session_held_earlier() {
+    for (label, change) in [("removed", "rm .env"), ("moved", "mv .env y")] {
+        let (_d, r) = linked_template();
+        let Some(mut h) = configured(&[&r]) else { return };
+        let list = json!([entry("s1", "show", r.join(".env.example"))]);
+        // Call 1: the show is unapplied while the held name reaches the template, and the dentry change is not refused.
+        let (f1, out1, err1) = shell(&mut h, &r, &format!("{change}; echo CODE=$?"), Some(list.clone()));
+        assert!(out1.contains("CODE=0"), "{label}: the call could not {change}: {out1} {err1}");
+        let u1 = unapplied(&f1);
+        assert_eq!(u1.len(), 1, "{label}: positive control, the first call's show is unapplied: {f1}");
+        assert_eq!(
+            u1[0]["link"],
+            json!(r.join(".env")),
+            "{label}: the show is not reported against the held name: {f1}"
+        );
+        assert!(u1[0].get("heldEarlier").is_none(), "{label}: a held NAME reported a file as held earlier: {f1}");
+        // Call 2: no held name reaches the template now, and the same show still releases nothing.
+        let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", Some(list.clone()));
+        assert!(
+            out2.trim() == "CODE=1",
+            "{label}: the later call's read of the template was not refused (CODE=1): {out2} {err2}"
+        );
+        assert!(
+            err2.contains("Permission denied") && !err2.contains("TEMPLATE-VALUE"),
+            "{label}: the read was refused by another mechanism than measured, or printed the template: {err2}"
+        );
+        let u2 = unapplied(&f2);
+        assert_eq!(u2.len(), 1, "{label}: the standing show that was not applied is not reported: {f2}");
+        assert_eq!(u2[0]["id"], json!("s1"), "{label}: {f2}");
+        assert_eq!(
+            u2[0]["link"],
+            json!(r.join(".env.example")),
+            "{label}: the report does not name the file the session held earlier: {f2}"
+        );
+        assert_eq!(
+            u2[0]["heldEarlier"],
+            json!(true),
+            "{label}: the report does not say the session held it earlier: {f2}"
+        );
+        assert!(u2[0].get("heldBy").is_none(), "{label}: a default hold must not name a rule: {f2}");
+        let held2 = f2["hiddenSecrets"].as_array().unwrap();
+        assert!(
+            held2.contains(&json!(r.join(".env.example"))),
+            "{label}: the facts do not name the template held: {f2}"
+        );
+        h.close();
+    }
+    // A show of the whole FAMILY after the move (`show .env*`) releases nothing either: only the template matches now.
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let (_f1, out1, err1) = shell(&mut h, &r, "mv .env y; echo CODE=$?", None);
+    assert!(out1.contains("CODE=0"), "the call could not move the link: {out1} {err1}");
+    let (f2, out2, err2) =
+        shell(&mut h, &r, "cat .env.example; echo CODE=$?", Some(json!([entry("s1", "show", r.join(".env*"))])));
+    assert!(
+        out2.trim() == "CODE=1" && !err2.contains("TEMPLATE-VALUE"),
+        "a family show released the template: {out2} {err2}"
+    );
+    let u = unapplied(&f2);
+    assert_eq!(u.len(), 1, "a show of the family is not reported as unapplied: {f2}");
+    assert_eq!(u[0]["link"], json!(r.join(".env.example")), "{f2}");
+    assert_eq!(u[0]["heldEarlier"], json!(true), "{f2}");
+    h.close();
+}
+
+/// A hardlink of the held NAME leaves `.env` at its name, so the template is still reached by a held name in the next
+/// call: the standing show is reported against `.env` by the group rule, never as `heldEarlier`. Pinned so the memory
+/// cannot quietly take over the shape it was not built for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hardlink_of_the_held_name_keeps_the_show_against_the_held_name() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let list = json!([entry("s1", "show", r.join(".env.example"))]);
+    let (f1, out1, err1) = shell(&mut h, &r, "ln .env l; echo CODE=$?", Some(list.clone()));
+    assert!(out1.contains("CODE=0"), "the call could not hardlink the held name: {out1} {err1}");
+    let u1 = unapplied(&f1);
+    assert_eq!(u1.len(), 1, "{f1}");
+    assert_eq!(u1[0]["link"], json!(r.join(".env")), "{f1}");
+    let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", Some(list));
+    assert!(out2.trim() == "CODE=1", "the later call's read was not refused: {out2} {err2}");
+    assert!(err2.contains("Permission denied") && !err2.contains("TEMPLATE-VALUE"), "{err2}");
+    let u2 = unapplied(&f2);
+    assert_eq!(u2.len(), 1, "{f2}");
+    assert_eq!(
+        u2[0]["link"],
+        json!(r.join(".env")),
+        "the hardlink changed which name the show is reported against: {f2}"
+    );
+    assert!(u2[0].get("heldEarlier").is_none(), "a file a held name still reaches is reported held earlier: {f2}");
+    h.close();
+}
+
+/// The stated limit (#64's repair does not outlive the session): a NEW host on the same root has no memory, and after
+/// the link moved the template is an ordinary readable file. PROTOCOL.md: "A new session starts with nothing held
+/// earlier."
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fresh_session_after_the_move_reads_the_template() {
+    let (_d, r) = linked_template();
+    let Some(mut h1) = configured(&[&r]) else { return };
+    let (_f1, out1, err1) = shell(&mut h1, &r, "mv .env y; echo CODE=$?", None);
+    assert!(out1.contains("CODE=0"), "the first session could not move the link: {out1} {err1}");
+    h1.close();
+    let Some(mut h2) = configured(&[&r]) else { return };
+    let (f2, out2, err2) = shell(&mut h2, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(
+        out2.trim() == "TEMPLATE-VALUE\nCODE=0",
+        "the fresh session cannot read the template; the stated limit changed (#64): {out2} {err2}"
+    );
+    assert!(
+        !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the fresh session reports a template it never held: {f2}"
+    );
+    assert_eq!(unapplied(&f2).len(), 0, "{f2}");
+    h2.close();
+}
+
+/// The stated limit the coordinator asked to pin (SANDBOX.md, "Limits, said plainly"): a person who SHOWS both names
+/// in the call that removes the link releases the file, and the release is the session's memory forgetting it — so the
+/// next call, with the shows gone, reads the template as an ordinary file. Both spellings of "both names" are measured.
+///
+/// Each iteration OPENS with a no-show call, so the template's inode is in the memory before the shows meet it: the
+/// row measures the FORGET (session.rs's prune), not the absence of a record. Delete that prune loop and the final
+/// read here is refused — which is what makes the limit a limit rather than a hole.
+#[cfg(target_os = "linux")]
+#[test]
+fn showing_both_names_in_the_call_that_removes_the_link_forgets_it_for_the_session() {
+    for (label, both) in [("two shows", 0), ("a family show", 1)] {
+        let (_d, r) = linked_template();
+        let Some(mut h) = configured(&[&r]) else { return };
+        let (f0, out0, err0) = shell(&mut h, &r, "cat .env.example 2>/dev/null; echo CODE=$?", None);
+        assert!(out0.trim() == "CODE=1", "{label}: the opening no-show call read the template: {out0} {err0}");
+        assert!(
+            f0["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+            "{label}: the opening no-show call does not report the template held, so no inode was recorded: {f0}"
+        );
+        let list = if both == 0 {
+            json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))])
+        } else {
+            json!([entry("s1", "show", r.join(".env*"))])
+        };
+        let (f1, out1, err1) = shell(&mut h, &r, "rm .env; echo CODE=$?", Some(list));
+        assert!(out1.contains("CODE=0"), "{label}: a released pair must be removable: {out1} {err1}");
+        assert_eq!(unapplied(&f1).len(), 0, "{label}: a released pair is reported unapplied: {f1}");
+        assert!(r.join(".env").symlink_metadata().is_err(), "{label}: the link is still there: {out1}");
+        let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+        assert!(
+            out2.trim() == "TEMPLATE-VALUE\nCODE=0",
+            "{label}: the stated limit changed, a released file still read as held: {out2} {err2}"
+        );
+        assert!(
+            !f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+            "{label}: the released file is still reported held: {f2}"
+        );
+        h.close();
+    }
+}
+
+/// The other order: the shows are removed while `.env` still exists, so the next call holds the group again and the
+/// session records the inode again; the call after that removes the link, and the read after THAT is refused. This is
+/// the limit's boundary: what makes the release above a limit is that it forgets the file, not the order of shows.
+#[cfg(target_os = "linux")]
+#[test]
+fn removing_the_shows_while_the_link_exists_reholds_it_for_the_session() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    // Call 1: both shown, released; the session forgets the file.
+    let (_f1, out1, err1) = shell(&mut h, &r, "echo SHOWN", Some(both));
+    assert!(out1.contains("SHOWN"), "{out1} {err1}");
+    // Call 2: no shows, `.env` still there: the group is held again and the inode recorded.
+    let (f2, out2, err2) = shell(&mut h, &r, "cat .env.example 2>/dev/null; echo CODE=$?", None);
+    assert!(out2.trim() == "CODE=1", "the re-held call read the template: {out2} {err2}");
+    assert!(
+        f2["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the re-held call does not report the template: {f2}"
+    );
+    // Call 3: the link is removed (a dentry change Linux cannot refuse).
+    let (_f3, out3, err3) = shell(&mut h, &r, "rm .env; echo CODE=$?", None);
+    assert!(out3.contains("CODE=0"), "the link was not removable: {out3} {err3}");
+    // Call 4: the read after that is refused, from the memory call 2 recorded.
+    let (f4, out4, err4) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(out4.trim() == "CODE=1", "the read after the removal was not refused: {out4} {err4}");
+    assert!(err4.contains("Permission denied") && !err4.contains("TEMPLATE-VALUE"), "{err4}");
+    assert!(
+        f4["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the removal does not report the template: {f4}"
+    );
+    h.close();
+}
+
+/// One pipe of two stages, then a later call that moves the link and a further one that reads the template with no
+/// list. `first_both`/`second_both` decide which stage carries both shows (the other stage has no list). The stages
+/// read nothing, so the pipe's own answer is not what is measured: the memory it leaves and the read after it are.
+#[cfg(target_os = "linux")]
+fn pipe_then_move_then_read(first_both: bool, second_both: bool) -> Option<(PathBuf, Value, String, String)> {
+    let (_d, r) = linked_template();
+    let mut h = configured(&[&r])?;
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let spawn_stage = |h: &mut Host, shows: bool, tag: &str| {
+        let mut args = json!({ "argv": ["sh", "-c", format!("printf {tag}")], "cwd": r });
+        if shows {
+            args["hideList"] = both.clone();
+        }
+        h.ok("spawn", args)["id"].as_str().unwrap().to_string()
+    };
+    let a = spawn_stage(&mut h, first_both, "A");
+    let b = spawn_stage(&mut h, second_both, "B");
+    h.ok("pipe", json!({ "ids": [a.clone(), b.clone()] }));
+    h.done(&b);
+    h.done(&a);
+    // A later call moves the link (a dentry change Linux cannot refuse); a further one reads the template with no list.
+    let (_fm, outm, errm) = shell(&mut h, &r, "mv .env y; echo CODE=$?", None);
+    assert!(outm.contains("CODE=0"), "the link was not movable after the pipe: {outm} {errm}");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    h.close();
+    Some((r, f, out, err))
+}
+
+/// Pipe row (reviews-2, comment 7339920076): the stages fold into the session's memory together, HELD WINNING, whatever
+/// their order. Stage 1 shows both names and stage 2 shows none; a later call moves the link, and the read after it is
+/// refused. Before 5d4c495 this order held already, and the row pins it so the fold is measured in both directions.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_both_shown_then_no_shows_keeps_the_template_held() {
+    let Some((r, f, out, err)) = pipe_then_move_then_read(true, false) else { return };
+    assert!(out.trim() == "CODE=1", "the read after the pipe's move was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
+}
+
+/// Pipe row (files-host): the FIRST call of a session is a pipe whose LAST stage fails at launch. The stages before it
+/// started and ran — stage 1 shows both names, stage 2 moves the held-name link — so their recalls are the session's
+/// memory even though the pipe answers an error. Before 6bf91f1 the failure return skipped `remember`, so none of the
+/// pipe's stages was remembered and the later read answered the template.
+///
+/// The failing stage is made to fail only AFTER stage 2's `mv` has run: its launch re-hashes every pin in order, each
+/// at the 16 MiB pin cap, and only the LAST was changed after its facts were read, so `PinChanged` is answered after
+/// ~240 MiB of hashing — a window the `mv` wins on any schedule. `y` existing is the proof the move ran: when it does
+/// not, the row FAILS rather than passing on the held-name link the move would have removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_whose_last_stage_fails_at_launch_keeps_the_recalls_of_the_stages_that_ran() {
+    const PINS: usize = 16;
+    const PIN_BYTES: u64 = 16 << 20; // facts::MAX_PIN_BYTES: a larger file is not pinned at all
+    let (_d, r) = linked_template();
+    let pins: Vec<PathBuf> = (0..PINS)
+        .map(|i| {
+            let p = r.join(format!("pin{i}.bin"));
+            std::fs::File::create(&p).unwrap().set_len(PIN_BYTES).unwrap();
+            p
+        })
+        .collect();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let id = |h: &mut Host, args: Value| h.ok("spawn", args)["id"].as_str().unwrap().to_string();
+    // Stage 1 shows both names; stage 2 moves the held-name link; stage 3 is pinned on every file and will fail.
+    let a = id(&mut h, json!({ "argv": ["sh", "-c", "printf A"], "cwd": r, "hideList": both }));
+    let b = id(&mut h, json!({ "argv": ["sh", "-c", "mv .env y"], "cwd": r }));
+    let mut argv = vec![json!("sh"), json!("-c"), json!("printf C")];
+    let mut path_args = Vec::new();
+    for (i, p) in pins.iter().enumerate() {
+        argv.push(json!(p));
+        path_args.push(json!({ "arg": i + 3, "hash": true }));
+    }
+    let c = id(&mut h, json!({ "argv": argv, "cwd": r, "pathArgs": path_args }));
+    // The facts hashed every pin. Change the LAST one, which the check reaches only after hashing the rest.
+    std::fs::write(pins.last().unwrap(), b"changed after the facts").unwrap();
+    let (code, message) =
+        h.call("pipe", json!({ "ids": [a, b, c] })).expect_err("the pipe started a stage whose pin changed");
+    assert_eq!(code, "PinChanged", "the pipe did not answer the changed pin: {code}: {message}");
+    // ANTI-VACUITY: the move must have run before the failing stage answered. If it did not, the refusal below would
+    // be the held-name link still being there, and the row would measure nothing.
+    assert!(r.join("y").exists(), "stage 2's `mv .env y` did not run before the pipe failed: {code}: {message}");
+    assert!(!r.join(".env").exists(), "the held-name link is still there after stage 2: {code}: {message}");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(out.trim() == "CODE=1", "the read after the failed pipe was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the failed pipe does not report the template: {f}"
+    );
+    h.close();
+}
+
+/// Pipe row (files-host): held wins across the stages when the stage that MOVES the link is also the one that shows
+/// both names, and nothing outside the pipe re-holds the inode afterwards. Stage 1 holds it (no list); stage 2 shows
+/// both and renames the held-name link away; the read after the pipe is refused by the session's memory, and the
+/// template is listed. A per-stage fold would have let stage 2's show forget what stage 1 held, and the read would
+/// answer the template — the reason the stages' recalls are folded after the loop, not applied as each starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_no_shows_then_a_move_showing_both_keeps_the_template_held() {
+    let (_d, r) = linked_template();
+    let Some(mut h) = configured(&[&r]) else { return };
+    let both = json!([entry("s1", "show", r.join(".env")), entry("s2", "show", r.join(".env.example"))]);
+    let id = |h: &mut Host, args: Value| h.ok("spawn", args)["id"].as_str().unwrap().to_string();
+    let a = id(&mut h, json!({ "argv": ["sh", "-c", "printf A"], "cwd": r }));
+    let b = id(&mut h, json!({ "argv": ["sh", "-c", "mv .env y"], "cwd": r, "hideList": both }));
+    h.ok("pipe", json!({ "ids": [a.clone(), b.clone()] }));
+    h.done(&b);
+    h.done(&a);
+    assert!(r.join("y").symlink_metadata().is_ok(), "stage 2 did not move the link");
+    assert!(r.join(".env").symlink_metadata().is_err(), "the held-name link is still there after stage 2");
+    let (f, out, err) = shell(&mut h, &r, "cat .env.example; echo CODE=$?", None);
+    assert!(out.trim() == "CODE=1", "the read after the pipe was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
+    h.close();
+}
+
+/// The order that forgot before 5d4c495: stage 1 shows none and stage 2 shows both names. Held wins, so the move and
+/// the read after it are refused exactly as above — a later stage's `show` releases nothing another stage held.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_of_no_shows_then_both_shown_keeps_the_template_held() {
+    let Some((r, f, out, err)) = pipe_then_move_then_read(false, true) else { return };
+    assert!(out.trim() == "CODE=1", "the read after the pipe's move was not refused: {out} {err}");
+    assert!(err.contains("Permission denied") && !err.contains("TEMPLATE-VALUE"), "{err}");
+    assert!(
+        f["hiddenSecrets"].as_array().unwrap().contains(&json!(r.join(".env.example"))),
+        "the read after the pipe does not report the template: {f}"
+    );
 }

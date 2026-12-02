@@ -2,7 +2,7 @@
 
 What the extension's service worker and `wmlhost` say to each other over native messaging. The design behind it, and why
 the host resolves facts but never decides, is window-ml's
-[`SHELL.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SHELL.md); this file is the wire as built.
+[`SHELL.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SHELL.md); this file is the wire as built.
 
 ## Framing
 
@@ -19,7 +19,7 @@ and the held output is deleted.
 
 ## Calls and answers
 
-The shapes follow window-ml's [`ML_WIRE.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/ML_WIRE.md):
+The shapes follow window-ml's [`ML_WIRE.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/ML_WIRE.md):
 the extension sends a call with a sequence number, and the host answers that number once, with a value or an error.
 
 ```jsonc
@@ -268,6 +268,14 @@ readable what the person hid.
   member. Paths and ids only, never a file's content; `[]` when nothing is unapplied, and for an unsandboxed call. On
   Linux a `show` under a directory a `hide` masks is not released: the mask is the directory's, and the person removes
   or narrows the `hide`.
+- **A file held earlier in the session stays held.** A root-top file a call of this session started under held stays
+  held in the session's later calls under whatever root-top name it has then (by device and inode), and is listed in
+  `hiddenSecrets`, until a `show` releases it with a held name still reaching it. Once no held name reaches it (the call
+  renamed or removed the link, which Linux cannot refuse), no `show` releases it in that session: each `show` that
+  decides it is reported as `{ "id": …, "link": "<that file>", "heldEarlier": true }`. The stages of a `pipe` all start
+  from the memory as it was before the pipe, and held wins between them: a file any stage held stays held even if
+  another stage's `show` released it. A pipe stage that started counts even if a later stage fails to start; a call that
+  never started leaves the memory as it was. A new session starts with nothing held earlier.
 - **A path argument** whose resolved path a `hide` holds has `"hiddenBy": "<id>"` in its `paths` entry and is
   re-allowed for that call when the call is started, as a named secret is: the worker asks first and names the entry.
 - **An unsandboxed call** (`host-plain`) applies no entry, as it applies no default.
@@ -501,7 +509,7 @@ The temp file is deleted by `discard`, by TTL expiry, by a failed `commit`, by a
 
 A mount is a directory inside a configured root that the host holds open for one chat session, so a cell's file request
 is resolved against a descriptor the host already has instead of a path it must re-trust. The design is window-ml's
-[`FILE_ATTACHMENTS.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/FILE_ATTACHMENTS.md), "What
+[`FILE_ATTACHMENTS.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/FILE_ATTACHMENTS.md), "What
 window-ml-host must do for mounts, `/files` and `ml.sh` diffs" (H1 to H8). The split is the one `spawn` has: the host
 resolves facts and refuses what no policy may lift; whether a read or write is free or asks the person is the worker's
 judgment, made over the facts and sent back as a `basis`. Offered over a native connection only: over the hub the eight
@@ -667,7 +675,7 @@ Without one: the rename refuses to replace (as a put's `replace: false` does), a
 no OS call does both, so a writer that lands between them is lost. The window is the two syscalls; nothing closes it.
 
 **The splice** (window-ml
-[`SECRET_HANDLES.md`](https://github.com/parawanderer/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
+[`SECRET_HANDLES.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
 value written back to its own file is restored", ruling 100). A store's `commit` may carry `splice: { parts }`, which
 restores bytes of the file the commit replaces into the bytes sent, so a value the model only ever read redacted keeps
 its real bytes when the model writes the file back. No value crosses from the worker: it reads the file with `fetch`,
