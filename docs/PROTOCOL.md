@@ -270,11 +270,12 @@ readable what the person hid.
   or narrows the `hide`.
 - **A file held earlier in the session stays held.** A root-top file a call of this session started under held stays
   held in the session's later calls under whatever root-top name it has then (by device and inode), and is listed in
-  `hiddenSecrets`, until a `show` releases it with a held name still reaching it. Once no held name reaches it (the
-  call renamed or removed the link, which Linux cannot refuse), no `show` releases it in that session: each `show` that
-  decides it is reported as `{ "id": …, "link": "<that file>", "heldEarlier": true }`. The stages of a `pipe` all
-  start from the memory as it was before the pipe, and held wins between them: a file any stage held stays held even
-  if another stage's `show` released it. A new session starts with nothing held earlier.
+  `hiddenSecrets`, until a `show` releases it with a held name still reaching it. Once no held name reaches it (the call
+  renamed or removed the link, which Linux cannot refuse), no `show` releases it in that session: each `show` that
+  decides it is reported as `{ "id": …, "link": "<that file>", "heldEarlier": true }`. The stages of a `pipe` all start
+  from the memory as it was before the pipe, and held wins between them: a file any stage held stays held even if
+  another stage's `show` released it. A pipe stage that started counts even if a later stage fails to start; a call that
+  never started leaves the memory as it was. A new session starts with nothing held earlier.
 - **A path argument** whose resolved path a `hide` holds has `"hiddenBy": "<id>"` in its `paths` entry and is
   re-allowed for that call when the call is started, as a named secret is: the worker asks first and names the entry.
 - **An unsandboxed call** (`host-plain`) applies no entry, as it applies no default.

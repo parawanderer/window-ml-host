@@ -193,6 +193,10 @@ struct Recall {
     shown: sandbox::Earlier,
 }
 
+/// A started call as `launch` hands it back: the process, the next stage's stdin when its stdout is piped on (or the
+/// error that stopped it being handed on), its `unappliedShows`, and its recall.
+type Launched = (runner::Running, Option<Result<Stdio, Fail>>, Value, Recall);
+
 /// Folds recalls into a session's memory, held winning: every file any of them held is remembered, and a file is
 /// forgotten only if one of them showed it and none held it.
 fn apply_recalls(memory: &mut sandbox::Earlier, recalls: &[Recall]) {
@@ -1102,7 +1106,15 @@ impl Session {
                     started.push(r);
                     unapplied.push(u);
                     recalls.push(m);
-                    stdin = next.unwrap_or_else(Stdio::null);
+                    // A stage whose stdout could not be handed on has started all the same: it is ended below with
+                    // the others, and its recall counts.
+                    match next.transpose() {
+                        Ok(next) => stdin = next.unwrap_or_else(Stdio::null),
+                        Err(f) => {
+                            failure = Some(f);
+                            break;
+                        }
+                    }
                 }
                 Err(f) => {
                     failure = Some(f);
@@ -1164,14 +1176,9 @@ impl Session {
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
     /// as its standard input. With `pipe_out` its stdout is handed back as the next stage's stdin instead of being
     /// held, and with it the shows the sandbox it started under did not apply (`unappliedShows`). On failure nothing
-    /// of it is left behind.
-    fn launch(
-        &self,
-        id: &str,
-        p: &Pending,
-        stdin: Stdio,
-        pipe_out: bool,
-    ) -> Result<(runner::Running, Option<Stdio>, Value, Recall), Fail> {
+    /// of it is left behind, except when its stdout cannot be handed on: the call has started by then, so it comes
+    /// back with the error in place of the stdin, for the pipe to end it and still count its recall.
+    fn launch(&self, id: &str, p: &Pending, stdin: Stdio, pipe_out: bool) -> Result<Launched, Fail> {
         // A pinned file that changed since its facts were read is a different program than the one judged.
         if let Some((path, _)) = p.pins.iter().find(|(path, h)| facts::file_sha256(path) != *h) {
             return fail("PinChanged", format!("{} changed after its facts were read", path.display()));
@@ -1328,17 +1335,7 @@ impl Session {
             Ok(r) => r,
             Err(e) => return failed(Fail(code, e.to_string())),
         };
-        let next = if pipe_out {
-            match running.take_stdout() {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    runner::kill_now(running.pid);
-                    return failed(Fail(code, format!("pipe: {e}")));
-                }
-            }
-        } else {
-            None
-        };
+        let next = pipe_out.then(|| running.take_stdout().map_err(|e| Fail(code, format!("pipe: {e}"))));
         Ok((running, next, unapplied, recall))
     }
 
