@@ -15,7 +15,7 @@ pub const OLD_HOST_NAME: &str = "com.parawanderer.window_ml_host";
 const OLD_MANIFEST_MAX: u64 = 64 * 1024;
 
 /// Whether `file` is a host manifest this installer wrote under [`OLD_HOST_NAME`]: a regular file (a symlink is not
-/// followed) of at most [`OLD_MANIFEST_MAX`] bytes, a JSON object whose `name` is the old name and whose `path` names a
+/// followed) of at most `OLD_MANIFEST_MAX` (64 KiB), a JSON object whose `name` is the old name and whose `path` names a
 /// `wmlhost` binary. Anything else under that name is someone else's and is left alone.
 pub fn is_ours(file: &Path) -> bool {
     let Ok(md) = std::fs::symlink_metadata(file) else { return false };
