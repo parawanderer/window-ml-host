@@ -272,8 +272,9 @@ readable what the person hid.
   held in the session's later calls under whatever root-top name it has then (by device and inode), and is listed in
   `hiddenSecrets`, until a `show` releases it with a held name still reaching it. Once no held name reaches it (the
   call renamed or removed the link, which Linux cannot refuse), no `show` releases it in that session: each `show` that
-  decides it is reported as `{ "id": …, "link": "<that file>", "heldEarlier": true }`. A new session starts with
-  nothing held earlier.
+  decides it is reported as `{ "id": …, "link": "<that file>", "heldEarlier": true }`. The stages of a `pipe` all
+  start from the memory as it was before the pipe, and held wins between them: a file any stage held stays held even
+  if another stage's `show` released it. A new session starts with nothing held earlier.
 - **A path argument** whose resolved path a `hide` holds has `"hiddenBy": "<id>"` in its `paths` entry and is
   re-allowed for that call when the call is started, as a named secret is: the worker asks first and names the entry.
 - **An unsandboxed call** (`host-plain`) applies no entry, as it applies no default.

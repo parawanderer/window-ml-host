@@ -185,6 +185,26 @@ struct State {
     held_inodes: sandbox::Earlier,
 }
 
+/// What one call's sandbox means for the session's memory (`State::held_inodes`): the root-top files, by device and
+/// inode, it is held from, and those a `show` released for it.
+#[derive(Default)]
+struct Recall {
+    held: sandbox::Earlier,
+    shown: sandbox::Earlier,
+}
+
+/// Folds recalls into a session's memory, held winning: every file any of them held is remembered, and a file is
+/// forgotten only if one of them showed it and none held it.
+fn apply_recalls(memory: &mut sandbox::Earlier, recalls: &[Recall]) {
+    let held: sandbox::Earlier = recalls.iter().flat_map(|r| r.held.iter().copied()).collect();
+    for f in recalls.iter().flat_map(|r| &r.shown) {
+        if !held.contains(f) {
+            memory.remove(f);
+        }
+    }
+    memory.extend(held);
+}
+
 impl State {
     /// Drops what waited past its TTL: pending spawns, and puts (whose temp files go with them).
     fn sweep(&mut self) {
@@ -1029,7 +1049,8 @@ impl Session {
         // The work tree before the program runs (H13), then the protected names: `done` reports what changed since.
         let snap = self.snapshot(&p).await;
         let protected = tripwire::snapshot(&p.config.roots);
-        let (running, _, unapplied) = self.launch(id, &p, Stdio::null(), false)?;
+        let (running, _, unapplied, recall) = self.launch(id, &p, Stdio::null(), false)?;
+        self.remember(&[recall]);
         let pid = running.pid;
         let (cancel, meter, lives) = self.register(id, pid, &p, &protected, false);
         self.send(json!({ "seq": seq, "value": { "id": id, "pid": pid, "unappliedShows": unapplied } }));
@@ -1070,13 +1091,17 @@ impl Session {
         let protected = tripwire::snapshot(&stages[0].config.roots);
         let mut started: Vec<runner::Running> = Vec::new();
         let mut unapplied: Vec<Value> = Vec::new();
+        // Every stage resolves its hides against the memory as it was before the pipe; the stages' recalls are applied
+        // together once all have started, so no stage's show undoes another's hold.
+        let mut recalls: Vec<Recall> = Vec::new();
         let mut failure = None;
         let mut stdin = Stdio::null();
         for (i, (id, p)) in ids.iter().zip(&stages).enumerate() {
             match self.launch(id, p, stdin, i + 1 < stages.len()) {
-                Ok((r, next, u)) => {
+                Ok((r, next, u, m)) => {
                     started.push(r);
                     unapplied.push(u);
+                    recalls.push(m);
                     stdin = next.unwrap_or_else(Stdio::null);
                 }
                 Err(f) => {
@@ -1085,6 +1110,8 @@ impl Session {
                 }
             }
         }
+        // The stages that started ran, even if a later one failed to: their recalls count.
+        self.remember(&recalls);
         if let Some(f) = failure {
             // The stages already started never get a `done`: end them, and drop their temp directories.
             for (r, id) in started.into_iter().zip(&ids) {
@@ -1110,25 +1137,28 @@ impl Session {
         Ok(())
     }
 
-    /// Records in the session's memory each root-top file this call is held from, and forgets each one a `show`
-    /// released: a later call holds a remembered file under whatever root-top name it has then, so renaming or removing
+    /// What one call's sandbox means for the session's memory: the root-top files it is held from, and those a `show`
+    /// released. A later call holds a remembered file under whatever root-top name it has then, so renaming or removing
     /// the held-name link that reached it (which Linux cannot refuse) does not release it.
-    fn remember_held(&self, plan: &Plan, hides: &sandbox::Hides) {
+    fn recall(plan: &Plan, hides: &sandbox::Hides) -> Recall {
         use std::os::unix::fs::MetadataExt;
         let unheld: Vec<PathBuf> = plan.allow_read.iter().chain(&hides.shown).cloned().collect();
-        let held: Vec<(u64, u64)> = sandbox::root_top_groups_with(&plan.roots, &unheld, &hides.earlier)
+        let held = sandbox::root_top_groups_with(&plan.roots, &unheld, &hides.earlier)
             .iter()
             .flatten()
             .filter_map(|m| std::fs::metadata(&m.path).ok())
             .map(|md| (md.dev(), md.ino()))
             .collect();
-        let shown: Vec<(u64, u64)> =
+        let shown =
             hides.shown.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|md| (md.dev(), md.ino())).collect();
-        let mut st = self.state.lock().unwrap();
-        for f in shown {
-            st.held_inodes.remove(&f);
-        }
-        st.held_inodes.extend(held);
+        Recall { held, shown }
+    }
+
+    /// Applies the recalls of one call, or of every stage of a pipe at once, to the session's memory. Held wins: every
+    /// file any of them held is remembered, and a file is forgotten only if one of them showed it and none held it, so
+    /// a pipe's memory does not depend on the order of its stages.
+    fn remember(&self, recalls: &[Recall]) {
+        apply_recalls(&mut self.state.lock().unwrap().held_inodes, recalls);
     }
 
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
@@ -1141,7 +1171,7 @@ impl Session {
         p: &Pending,
         stdin: Stdio,
         pipe_out: bool,
-    ) -> Result<(runner::Running, Option<Stdio>, Value), Fail> {
+    ) -> Result<(runner::Running, Option<Stdio>, Value, Recall), Fail> {
         // A pinned file that changed since its facts were read is a different program than the one judged.
         if let Some((path, _)) = p.pins.iter().find(|(path, h)| facts::file_sha256(path) != *h) {
             return fail("PinChanged", format!("{} changed after its facts were read", path.display()));
@@ -1209,6 +1239,7 @@ impl Session {
             call_proxy = Some(px);
         }
         let mut unapplied = p.hides.unapplied_json();
+        let mut recall = Recall::default();
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
             let exec = if env.program_only {
@@ -1274,7 +1305,7 @@ impl Session {
             } else {
                 sandbox::Hides { earlier, ..p.hides.clone() }
             };
-            self.remember_held(&plan, &hides);
+            recall = Self::recall(&plan, &hides);
             unapplied = hides.unapplied_json();
             let Some((prog, args)) =
                 sandbox::wrap_with(&self.host.sandbox, &plan, &hides, &p.program, &p.argv[1..], &p.cwd)
@@ -1308,7 +1339,7 @@ impl Session {
         } else {
             None
         };
-        Ok((running, next, unapplied))
+        Ok((running, next, unapplied, recall))
     }
 
     /// Records a started call in the owner table (and its ledger), starts the warden with the first one, and returns the
@@ -2252,6 +2283,27 @@ mod tests {
     }
     use super::*;
     use serde_json::Value;
+
+    // --- the session's memory of held files: a pipe's stages fold in together, held winning ---
+
+    #[test]
+    fn a_pipe_keeps_a_file_one_stage_held_and_another_showed_whatever_the_order_of_its_stages() {
+        let file = (1u64, 7u64);
+        let other = (1u64, 9u64);
+        let plain = || Recall { held: [file].into(), shown: Default::default() };
+        let both_shown = || Recall { held: Default::default(), shown: [file, other].into() };
+        for order in [vec![plain(), both_shown()], vec![both_shown(), plain()]] {
+            let mut memory: sandbox::Earlier = [other].into();
+            apply_recalls(&mut memory, &order);
+            assert_eq!(memory, [file].into(), "held wins over a show; a show with no hold forgets");
+        }
+        // Alone, the show forgets what it released; alone, the hold records.
+        let mut memory: sandbox::Earlier = [file].into();
+        apply_recalls(&mut memory, &[both_shown()]);
+        assert!(memory.is_empty());
+        apply_recalls(&mut memory, &[plain()]);
+        assert_eq!(memory, [file].into());
+    }
 
     // --- register over the hub: refused before anything is looked at ---
 
